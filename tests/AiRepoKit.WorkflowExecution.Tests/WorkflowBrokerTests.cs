@@ -3,6 +3,7 @@ namespace AiRepoKit.WorkflowExecution.Tests;
 using System.Diagnostics;
 using System.IO.Pipes;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Security.Principal;
@@ -57,6 +58,99 @@ public sealed class WorkflowBrokerTests : IDisposable
             AccessControlType.Allow));
 
         di.Create(ds);
+    }
+
+    private static void GrantMinimalSecondaryWorkerAccess(string path, string secondarySidString)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        DirectoryInfo di = new(path);
+        DirectorySecurity ds = di.GetAccessControl(AccessControlSections.Access);
+        SecurityIdentifier secondarySid = new(secondarySidString);
+
+        // Grant strictly minimal, non-inherited rights:
+        // - ReadAttributes: allows Directory.Exists and File.GetAttributes to query directory flags.
+        // - Traverse: allows traversing the path node if traverse checking is enforced.
+        // Invariants:
+        // - InheritanceFlags.None: do NOT propagate to locks/, slots/, active/, workflows/ subdirectories.
+        // - PropagationFlags.None
+        // - Strictly NO write, modify, delete, change permissions, or take ownership rights!
+        FileSystemAccessRule minimalRule = new(
+            secondarySid,
+            FileSystemRights.ReadAttributes | FileSystemRights.Traverse,
+            InheritanceFlags.None,
+            PropagationFlags.None,
+            AccessControlType.Allow);
+
+        ds.AddAccessRule(minimalRule);
+        di.SetAccessControl(ds);
+    }
+
+    private static void ValidateMinimalSecondaryWorkerAccess(string rootPath, string locksDirectoryPath, string secondarySidString)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        DirectoryInfo di = new(rootPath);
+        DirectorySecurity ds = di.GetAccessControl(AccessControlSections.Access);
+        SecurityIdentifier secondarySid = new(secondarySidString);
+
+        bool foundExplicitRule = false;
+        foreach (FileSystemAccessRule rule in ds.GetAccessRules(includeExplicit: true, includeInherited: false, typeof(SecurityIdentifier)))
+        {
+            if (rule.IdentityReference.Equals(secondarySid))
+            {
+                Assert.Equal(AccessControlType.Allow, rule.AccessControlType);
+                Assert.Equal(InheritanceFlags.None, rule.InheritanceFlags);
+                Assert.Equal(PropagationFlags.None, rule.PropagationFlags);
+
+                FileSystemRights allowed = rule.FileSystemRights;
+                Assert.True(
+                    (allowed & FileSystemRights.ReadAttributes) != 0,
+                    "Secondary worker must have ReadAttributes on storageRoot.");
+                Assert.True(
+                    (allowed & FileSystemRights.Traverse) != 0,
+                    "Secondary worker must have Traverse on storageRoot.");
+
+                // Validate that no ListDirectory/ReadData, write, modify, delete, or administrative rights were granted
+                FileSystemRights forbidden = FileSystemRights.ListDirectory |
+                                             FileSystemRights.WriteData |
+                                             FileSystemRights.AppendData |
+                                             FileSystemRights.WriteAttributes |
+                                             FileSystemRights.WriteExtendedAttributes |
+                                             FileSystemRights.Delete |
+                                             FileSystemRights.DeleteSubdirectoriesAndFiles |
+                                             FileSystemRights.ChangePermissions |
+                                             FileSystemRights.TakeOwnership;
+                Assert.Equal(0, (int)(allowed & forbidden));
+                foundExplicitRule = true;
+            }
+        }
+
+        Assert.True(foundExplicitRule, $"Explicit minimal ACE for secondary SID '{secondarySidString}' was not found on storageRoot.");
+
+        // If locks directory already exists, verify that secondary worker has NO rights on child coordination directory
+        if (Directory.Exists(locksDirectoryPath))
+        {
+            DirectoryInfo locksDi = new(locksDirectoryPath);
+            DirectorySecurity locksDs = locksDi.GetAccessControl(AccessControlSections.Access);
+            foreach (FileSystemAccessRule rule in locksDs.GetAccessRules(includeExplicit: true, includeInherited: true, typeof(SecurityIdentifier)))
+            {
+                Assert.False(
+                    rule.IdentityReference.Equals(secondarySid),
+                    $"Secondary SID '{secondarySidString}' must NOT have any access rule on child coordination directory '{locksDirectoryPath}'.");
+            }
+        }
+
+        // Explicit security limitation note:
+        // Validating the Windows DACL structure under the primary user's process confirms that
+        // the security descriptor is configured fail-closed with minimal rights. However, this
+        // ACL validation does NOT substitute for genuine execution under a live secondary OS principal.
     }
 
     private static void CreateWindowsDirectoryWithBrokerReadOnly(string path)
@@ -491,6 +585,478 @@ public sealed class WorkflowBrokerTests : IDisposable
         }
 
         return File.Exists(Path.Combine(dir, "AiRepoKit.CoordinationBroker.dll"));
+    }
+
+    private const int AT_FDCWD = -100;
+    private const int AT_SYMLINK_NOFOLLOW = 0x100;
+    private const uint STATX_BASIC_STATS = 0x07ff;
+    private const uint STATX_TYPE = 0x0001;
+    private const uint STATX_MODE = 0x0002;
+    private const uint STATX_UID = 0x0008;
+    private const uint STATX_INO = 0x0100;
+    private const uint STATX_REQUIRED_MASK = STATX_TYPE | STATX_MODE | STATX_UID | STATX_INO;
+    private const ushort S_IFMT = 0xF000;
+    private const ushort S_IFREG = 0x8000;
+    private const ushort S_IFDIR = 0x4000;
+    private const ushort S_IFLNK = 0xA000;
+    private const ushort S_ISVTX = 0x0200; // sticky bit (01000 octal)
+    private const ushort S_IWOTH = 0x0002;
+    private const ushort S_IWGRP = 0x0010;
+    private const ushort S_IROTH = 0x0004;
+    private const ushort S_IXOTH = 0x0001;
+
+    [StructLayout(LayoutKind.Explicit, Size = 256)]
+    private struct StagingStatx
+    {
+        [FieldOffset(0)]
+        public uint stx_mask;
+        [FieldOffset(20)]
+        public uint stx_uid;
+        [FieldOffset(24)]
+        public uint stx_gid;
+        [FieldOffset(28)]
+        public ushort stx_mode;
+        [FieldOffset(32)]
+        public ulong stx_ino;
+    }
+
+    [DllImport("libc", EntryPoint = "statx", SetLastError = true)]
+    private static extern int LinuxStatx(int dirfd, string pathname, int flags, uint mask, out StagingStatx statxbuf);
+
+    private static bool TryGetLinuxStatx(string path, bool followSymlink, out StagingStatx st)
+    {
+        st = default;
+        if (!OperatingSystem.IsLinux())
+        {
+            return false;
+        }
+
+        try
+        {
+            int flags = followSymlink ? 0 : AT_SYMLINK_NOFOLLOW;
+            int res = LinuxStatx(AT_FDCWD, path, flags, STATX_BASIC_STATS, out st);
+            return res == 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static void CheckNotSymlink(string path, string description)
+    {
+        // 1. LinkTarget check (uses lstat under the hood, detects symlinks without following)
+        FileSystemInfo fsi = Directory.Exists(path) ? new DirectoryInfo(path) : new FileInfo(path);
+        if (fsi.LinkTarget is not null)
+        {
+            throw new InvalidOperationException(
+                $"Security violation: {description} '{path}' is a symbolic link.");
+        }
+
+        // 2. Linux statx check with AT_SYMLINK_NOFOLLOW
+        if (OperatingSystem.IsLinux())
+        {
+            if (!TryGetLinuxStatx(path, followSymlink: false, out StagingStatx st))
+            {
+                throw new InvalidOperationException(
+                    $"OS inspection (statx) failed for {description} '{path}' (fail closed).");
+            }
+
+            if ((st.stx_mask & STATX_REQUIRED_MASK) != STATX_REQUIRED_MASK)
+            {
+                throw new InvalidOperationException(
+                    $"OS inspection (statx) for {description} '{path}' returned incomplete mask 0x{st.stx_mask:X} (fail closed).");
+            }
+
+            if ((st.stx_mode & S_IFMT) == S_IFLNK)
+            {
+                throw new InvalidOperationException(
+                    $"Security violation: {description} '{path}' is a POSIX symbolic link.");
+            }
+        }
+
+        // 3. Fallback to File.GetAttributes (fail-closed, inspects ReparsePoint on Windows)
+        FileAttributes attrs;
+        try
+        {
+            attrs = File.GetAttributes(path);
+        }
+        catch (Exception ex)
+        {
+            throw new InvalidOperationException(
+                $"Failed to inspect attributes for {description} '{path}' (fail closed): {ex.Message}",
+                ex);
+        }
+
+        if ((attrs & FileAttributes.ReparsePoint) != 0)
+        {
+            throw new InvalidOperationException(
+                $"Security violation: {description} '{path}' is a symbolic link or reparse point.");
+        }
+    }
+
+    private static void ValidateLinuxNodeSecurity(string path, bool isDirectory, bool isExecutable)
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            return;
+        }
+
+        uint currentUid = WorkflowBrokerIpcTransport.GetCurrentLinuxUserId();
+        if (!TryGetLinuxStatx(path, followSymlink: false, out StagingStatx st))
+        {
+            throw new InvalidOperationException($"OS inspection (statx) failed for '{path}' (fail closed).");
+        }
+
+        if ((st.stx_mask & STATX_REQUIRED_MASK) != STATX_REQUIRED_MASK)
+        {
+            throw new InvalidOperationException(
+                $"OS inspection (statx) for '{path}' returned incomplete mask 0x{st.stx_mask:X} (fail closed).");
+        }
+
+        if ((st.stx_mode & S_IFMT) == S_IFLNK)
+        {
+            throw new InvalidOperationException($"Security violation: '{path}' is a POSIX symbolic link.");
+        }
+
+        if (isDirectory)
+        {
+            if ((st.stx_mode & S_IFMT) != S_IFDIR)
+            {
+                throw new InvalidOperationException($"Path '{path}' is not a directory.");
+            }
+        }
+        else
+        {
+            if ((st.stx_mode & S_IFMT) != S_IFREG)
+            {
+                throw new InvalidOperationException($"Path '{path}' is not a regular file.");
+            }
+        }
+
+        if (st.stx_uid != currentUid && st.stx_uid != 0)
+        {
+            throw new InvalidOperationException(
+                $"Path '{path}' is owned by UID {st.stx_uid}, expected current UID {currentUid} or root (0).");
+        }
+
+        if ((st.stx_mode & (S_IWGRP | S_IWOTH)) != 0)
+        {
+            throw new InvalidOperationException(
+                $"Path '{path}' permits group or other write access (mode 0{Convert.ToString(st.stx_mode & 0xFFF, 8)}). Must be tamper-proof.");
+        }
+
+        if ((st.stx_mode & S_IROTH) == 0)
+        {
+            throw new InvalidOperationException(
+                $"Path '{path}' does not grant other read access (mode 0{Convert.ToString(st.stx_mode & 0xFFF, 8)}). Secondary worker requires read access.");
+        }
+
+        if (isDirectory || isExecutable)
+        {
+            if ((st.stx_mode & S_IXOTH) == 0)
+            {
+                throw new InvalidOperationException(
+                    $"Path '{path}' does not grant other execute/traverse access (mode 0{Convert.ToString(st.stx_mode & 0xFFF, 8)}). Secondary worker requires execute/traverse access.");
+            }
+        }
+    }
+
+    private static void ValidateStagingDirectorySecurity(string stagingDir)
+    {
+        CheckNotSymlink(stagingDir, "staging directory");
+
+        if (OperatingSystem.IsLinux())
+        {
+            uint currentUid = WorkflowBrokerIpcTransport.GetCurrentLinuxUserId();
+            string? current = Path.GetFullPath(stagingDir).TrimEnd('/');
+            bool isStagingDir = true;
+
+            while (!string.IsNullOrEmpty(current) && current != "/")
+            {
+                CheckNotSymlink(current, isStagingDir ? "staging directory" : "ancestor directory");
+
+                if (!TryGetLinuxStatx(current, followSymlink: false, out StagingStatx st))
+                {
+                    throw new InvalidOperationException($"OS inspection (statx) failed for '{current}'. Fail closed.");
+                }
+
+                if ((st.stx_mask & STATX_REQUIRED_MASK) != STATX_REQUIRED_MASK)
+                {
+                    throw new InvalidOperationException(
+                        $"OS inspection (statx) for '{current}' returned incomplete mask 0x{st.stx_mask:X} (fail closed).");
+                }
+
+                if ((st.stx_mode & S_IFMT) == S_IFLNK)
+                {
+                    throw new InvalidOperationException($"Path component '{current}' in staging hierarchy is a symbolic link.");
+                }
+
+                if ((st.stx_mode & S_IFMT) != S_IFDIR)
+                {
+                    throw new InvalidOperationException($"Path component '{current}' in staging hierarchy is not a directory.");
+                }
+
+                if (isStagingDir)
+                {
+                    if (st.stx_uid != currentUid && st.stx_uid != 0)
+                    {
+                        throw new InvalidOperationException(
+                            $"Staging directory '{current}' is owned by UID {st.stx_uid}, expected current UID {currentUid} or root (0).");
+                    }
+
+                    if ((st.stx_mode & (S_IWGRP | S_IWOTH)) != 0)
+                    {
+                        throw new InvalidOperationException(
+                            $"Staging directory '{current}' permits group or other write access (mode 0{Convert.ToString(st.stx_mode & 0xFFF, 8)}). Staging directory must be protected against secondary worker tampering.");
+                    }
+
+                    if ((st.stx_mode & (S_IROTH | S_IXOTH)) != (S_IROTH | S_IXOTH))
+                    {
+                        throw new InvalidOperationException(
+                            $"Staging directory '{current}' does not grant other rx permissions (mode 0{Convert.ToString(st.stx_mode & 0xFFF, 8)}). Secondary worker requires read and traverse access.");
+                    }
+
+                    isStagingDir = false;
+                }
+                else
+                {
+                    // Ancestor directory
+                    if (st.stx_uid != currentUid && st.stx_uid != 0)
+                    {
+                        throw new InvalidOperationException(
+                            $"Ancestor directory '{current}' is owned by UID {st.stx_uid} (must be root or current UID).");
+                    }
+
+                    if ((st.stx_mode & (S_IWGRP | S_IWOTH)) != 0)
+                    {
+                        bool stickyRootOwned = (st.stx_mode & S_ISVTX) != 0 && st.stx_uid == 0;
+                        if (!stickyRootOwned)
+                        {
+                            throw new InvalidOperationException(
+                                $"Ancestor directory '{current}' is writable by group/other without a root-owned sticky bit (mode 0{Convert.ToString(st.stx_mode & 0xFFF, 8)}).");
+                        }
+                    }
+
+                    // Ancestor MUST grant execute/traverse access to others
+                    if ((st.stx_mode & S_IXOTH) == 0)
+                    {
+                        throw new InvalidOperationException(
+                            $"Ancestor directory '{current}' does not grant other execute/traverse permissions (mode 0{Convert.ToString(st.stx_mode & 0xFFF, 8)}). Secondary worker requires traverse access through all ancestor directories.");
+                    }
+                }
+
+                current = Path.GetDirectoryName(current);
+            }
+        }
+    }
+
+    private sealed class CanonicalBuildManifest
+    {
+        public required string CanonicalDirectory { get; init; }
+        public required Dictionary<string, byte[]> RequiredFiles { get; init; }
+        public required HashSet<string> AllowedDirectories { get; init; }
+        public required Dictionary<string, byte[]> OptionalDebugFiles { get; init; }
+    }
+
+    private static CanonicalBuildManifest BuildCanonicalBuildManifest(string canonicalDir)
+    {
+        StringComparer comparer = OperatingSystem.IsWindows()
+            ? StringComparer.OrdinalIgnoreCase
+            : StringComparer.Ordinal;
+
+        Dictionary<string, byte[]> requiredFiles = new(comparer);
+        HashSet<string> allowedDirectories = new(comparer);
+        Dictionary<string, byte[]> optionalDebugFiles = new(comparer);
+
+        foreach (string dir in Directory.EnumerateDirectories(canonicalDir, "*", SearchOption.AllDirectories))
+        {
+            string relDir = Path.GetRelativePath(canonicalDir, dir);
+            allowedDirectories.Add(relDir);
+        }
+
+        foreach (string file in Directory.EnumerateFiles(canonicalDir, "*", SearchOption.AllDirectories))
+        {
+            string relFile = Path.GetRelativePath(canonicalDir, file);
+            byte[] hash = SHA256.HashData(File.ReadAllBytes(file));
+
+            if (Path.GetExtension(file).Equals(".pdb", StringComparison.OrdinalIgnoreCase))
+            {
+                optionalDebugFiles[relFile] = hash;
+            }
+            else
+            {
+                requiredFiles[relFile] = hash;
+            }
+        }
+
+        return new CanonicalBuildManifest
+        {
+            CanonicalDirectory = canonicalDir,
+            RequiredFiles = requiredFiles,
+            AllowedDirectories = allowedDirectories,
+            OptionalDebugFiles = optionalDebugFiles
+        };
+    }
+
+    private static void VerifyStagingDirectoryAgainstManifest(
+        string stagingDir,
+        CanonicalBuildManifest manifest,
+        string expectedExeName,
+        StringComparison comp)
+    {
+        // 1. Enforce that all directories in staging correspond to canonical directory structure
+        foreach (string dir in Directory.EnumerateDirectories(stagingDir, "*", SearchOption.AllDirectories))
+        {
+            string relDir = Path.GetRelativePath(stagingDir, dir);
+            if (!manifest.AllowedDirectories.Contains(relDir))
+            {
+                throw new InvalidOperationException(
+                    $"Unrecognized or unauthorized directory '{relDir}' in staging directory '{stagingDir}'. All staging directories must correspond to genuine canonical Release build structure.");
+            }
+
+            CheckNotSymlink(dir, $"staging subdirectory '{relDir}'");
+            if (OperatingSystem.IsLinux())
+            {
+                ValidateLinuxNodeSecurity(dir, isDirectory: true, isExecutable: false);
+            }
+        }
+
+        // 2. Enforce that all files in staging correspond to canonical manifest with identical hashes and permissions
+        foreach (string file in Directory.EnumerateFiles(stagingDir, "*", SearchOption.AllDirectories))
+        {
+            string relFile = Path.GetRelativePath(stagingDir, file);
+
+            // 1. Validate that the path exists in the canonical manifest (required or optional debug)
+            byte[] expectedHash;
+            bool isOptionalDebug = false;
+
+            if (manifest.RequiredFiles.TryGetValue(relFile, out byte[]? requiredHash))
+            {
+                expectedHash = requiredHash;
+            }
+            else if (manifest.OptionalDebugFiles.TryGetValue(relFile, out byte[]? debugHash))
+            {
+                expectedHash = debugHash;
+                isOptionalDebug = true;
+            }
+            else
+            {
+                throw new InvalidOperationException(
+                    $"Unrecognized or unauthorized artifact '{relFile}' in staging directory '{stagingDir}'. All staging artifacts must correspond to genuine canonical Release build outputs.");
+            }
+
+            // 2. Reject symbolic links and reparse points (applies to both required and optional artifacts)
+            string artifactDescription = isOptionalDebug
+                ? $"staged debug symbol '{relFile}'"
+                : $"staged artifact '{relFile}'";
+            CheckNotSymlink(file, artifactDescription);
+
+            // 3. Validate type, owner, and Linux permissions (applies to both required and optional artifacts)
+            bool isBrokerExe = string.Equals(relFile, expectedExeName, comp);
+            if (OperatingSystem.IsLinux())
+            {
+                ValidateLinuxNodeSecurity(file, isDirectory: false, isExecutable: isBrokerExe);
+            }
+
+            // 4. Calculate and compare SHA-256 hash
+            byte[] stagedHash = SHA256.HashData(File.ReadAllBytes(file));
+            if (!expectedHash.AsSpan().SequenceEqual(stagedHash))
+            {
+                string violationKind = isOptionalDebug ? "staged debug symbol" : "staged artifact";
+                throw new InvalidOperationException(
+                    $"Integrity violation: {violationKind} '{relFile}' SHA-256 hash does not match canonical Release build '{Path.Combine(manifest.CanonicalDirectory, relFile)}'.");
+            }
+        }
+    }
+
+    private static string FindSecondaryWorkerBrokerExecutable()
+    {
+        string? stagedOverride = Environment.GetEnvironmentVariable("AIREPO_SECONDARY_WORKER_BROKER_EXE");
+        if (stagedOverride is null)
+        {
+            return FindBrokerExecutable();
+        }
+
+        if (string.IsNullOrWhiteSpace(stagedOverride))
+        {
+            throw new InvalidOperationException(
+                "AIREPO_SECONDARY_WORKER_BROKER_EXE is configured with an empty or whitespace path. Configuration must be a fully qualified path or unset.");
+        }
+
+        if (!Path.IsPathFullyQualified(stagedOverride))
+        {
+            throw new InvalidOperationException(
+                $"AIREPO_SECONDARY_WORKER_BROKER_EXE must be a fully qualified (absolute) path: '{stagedOverride}'.");
+        }
+
+        string normalized = Path.GetFullPath(stagedOverride);
+
+        string expectedExeName = OperatingSystem.IsWindows()
+            ? "AiRepoKit.CoordinationBroker.exe"
+            : "AiRepoKit.CoordinationBroker";
+        string actualFileName = Path.GetFileName(normalized);
+        StringComparison comp = OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+        if (!string.Equals(actualFileName, expectedExeName, comp))
+        {
+            throw new InvalidOperationException(
+                $"AIREPO_SECONDARY_WORKER_BROKER_EXE file name mismatch: expected '{expectedExeName}', got '{actualFileName}'.");
+        }
+
+        if (!File.Exists(normalized))
+        {
+            throw new FileNotFoundException(
+                $"Staged broker executable not found: '{normalized}'.",
+                normalized);
+        }
+
+        string stagingDir = Path.GetDirectoryName(normalized)
+            ?? throw new InvalidOperationException($"Invalid staging directory for '{normalized}'.");
+
+        // 1. Locate genuine canonical Release build output and build full manifest
+        string canonicalExe = FindBrokerExecutable();
+        string canonicalDir = Path.GetDirectoryName(canonicalExe)
+            ?? throw new InvalidOperationException($"Invalid canonical directory for '{canonicalExe}'.");
+
+        CanonicalBuildManifest manifest = BuildCanonicalBuildManifest(canonicalDir);
+
+        // 2. Pre-check existence of essential companion artifacts explicitly first (deterministic contracts)
+        string dllCandidate = Path.Combine(stagingDir, "AiRepoKit.CoordinationBroker.dll");
+        if (!File.Exists(dllCandidate))
+        {
+            throw new FileNotFoundException(
+                $"Accompanying assembly 'AiRepoKit.CoordinationBroker.dll' not found in staging directory '{stagingDir}'.",
+                dllCandidate);
+        }
+
+        string runtimeConfigCandidate = Path.Combine(stagingDir, "AiRepoKit.CoordinationBroker.runtimeconfig.json");
+        if (!File.Exists(runtimeConfigCandidate))
+        {
+            throw new FileNotFoundException(
+                $"Accompanying 'AiRepoKit.CoordinationBroker.runtimeconfig.json' not found in staging directory '{stagingDir}'.",
+                runtimeConfigCandidate);
+        }
+
+        foreach (string requiredRelPath in manifest.RequiredFiles.Keys)
+        {
+            string stagedFile = Path.Combine(stagingDir, requiredRelPath);
+            if (!File.Exists(stagedFile))
+            {
+                throw new FileNotFoundException(
+                    $"Required canonical artifact '{requiredRelPath}' not found in staging directory '{stagingDir}'.",
+                    stagedFile);
+            }
+        }
+
+        // 3. Validate staging directory security and ancestor hierarchy
+        ValidateStagingDirectorySecurity(stagingDir);
+
+        // 4. Verify staging directory against full canonical build manifest
+        VerifyStagingDirectoryAgainstManifest(stagingDir, manifest, expectedExeName, comp);
+
+        return normalized;
     }
 
     // =========================================================================
@@ -2112,6 +2678,512 @@ public sealed class WorkflowBrokerTests : IDisposable
         Assert.True(broker.RejectedAuthenticationCount > 0, "Broker must have explicitly rejected unauthorized peer.");
     }
 
+    [Fact]
+    public void Broker_CrossPrincipalIPC_WindowsStorageRoot_GrantMinimalSecondaryWorkerAccess_AclValidationSucceeds()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        string root = this.CreateTempStorageRoot(protectWindowsAcl: true);
+        try
+        {
+            WorkflowSchedulerPaths paths = new(root);
+            string testSid = new SecurityIdentifier(WellKnownSidType.NetworkServiceSid, null).Value;
+
+            // Apply minimal ACE to storageRoot
+            GrantMinimalSecondaryWorkerAccess(root, testSid);
+
+            // Create child directory simulating locks/
+            Directory.CreateDirectory(paths.LocksDirectory);
+            CreateProtectedWindowsDirectory(paths.LocksDirectory);
+
+            // Validate ACL rules on root and lack of inheritance on child
+            ValidateMinimalSecondaryWorkerAccess(root, paths.LocksDirectory, testSid);
+
+            // Verify Directory.Exists and File.GetAttributes continue to succeed
+            Assert.True(Directory.Exists(root));
+            Assert.True((File.GetAttributes(root) & FileAttributes.Directory) != 0);
+        }
+        finally
+        {
+            try
+            {
+                if (Directory.Exists(root))
+                {
+                    Directory.Delete(root, recursive: true);
+                }
+            }
+            catch
+            {
+            }
+        }
+    }
+
+    [Fact]
+    public void Broker_CrossPrincipalIPC_SecondaryWorkerExecutableOverride_ValidationChecks()
+    {
+        string? originalEnv = Environment.GetEnvironmentVariable("AIREPO_SECONDARY_WORKER_BROKER_EXE");
+        string tempDir = Path.Combine(Path.GetTempPath(), "aik-broker-stage-test-" + Guid.NewGuid().ToString("N"));
+
+        try
+        {
+            // 1. When unset, resolves standard broker executable without throwing
+            Environment.SetEnvironmentVariable("AIREPO_SECONDARY_WORKER_BROKER_EXE", null);
+            string standardExe = FindSecondaryWorkerBrokerExecutable();
+            Assert.False(string.IsNullOrWhiteSpace(standardExe));
+            Assert.True(File.Exists(standardExe));
+
+            // 2. Empty string configuration triggers InvalidOperationException (no silent fallback!)
+            Environment.SetEnvironmentVariable("AIREPO_SECONDARY_WORKER_BROKER_EXE", "");
+            InvalidOperationException emptyEx = Assert.Throws<InvalidOperationException>(
+                () => FindSecondaryWorkerBrokerExecutable());
+            Assert.Contains("empty or whitespace", emptyEx.Message, StringComparison.OrdinalIgnoreCase);
+
+            // 3. Whitespace string configuration triggers InvalidOperationException (no silent fallback!)
+            Environment.SetEnvironmentVariable("AIREPO_SECONDARY_WORKER_BROKER_EXE", "   ");
+            InvalidOperationException wsEx = Assert.Throws<InvalidOperationException>(
+                () => FindSecondaryWorkerBrokerExecutable());
+            Assert.Contains("empty or whitespace", wsEx.Message, StringComparison.OrdinalIgnoreCase);
+
+            // 4. Relative path triggers InvalidOperationException
+            Environment.SetEnvironmentVariable("AIREPO_SECONDARY_WORKER_BROKER_EXE", "relative/path/broker");
+            InvalidOperationException relEx = Assert.Throws<InvalidOperationException>(
+                () => FindSecondaryWorkerBrokerExecutable());
+            Assert.Contains("must be a fully qualified (absolute) path", relEx.Message, StringComparison.OrdinalIgnoreCase);
+
+            // 5. On Windows, drive-relative or non-fully-qualified paths trigger InvalidOperationException
+            if (OperatingSystem.IsWindows())
+            {
+                Environment.SetEnvironmentVariable("AIREPO_SECONDARY_WORKER_BROKER_EXE", @"\relative\root\path");
+                InvalidOperationException driveRelEx = Assert.Throws<InvalidOperationException>(
+                    () => FindSecondaryWorkerBrokerExecutable());
+                Assert.Contains("must be a fully qualified (absolute) path", driveRelEx.Message, StringComparison.OrdinalIgnoreCase);
+            }
+
+            // 6. Non-existent file triggers FileNotFoundException
+            string nonExistent = OperatingSystem.IsWindows()
+                ? @"C:\Temp\non_existent_broker_test_12345\AiRepoKit.CoordinationBroker.exe"
+                : "/tmp/non_existent_broker_test_12345/AiRepoKit.CoordinationBroker";
+            Environment.SetEnvironmentVariable("AIREPO_SECONDARY_WORKER_BROKER_EXE", nonExistent);
+            Assert.Throws<FileNotFoundException>(
+                () => FindSecondaryWorkerBrokerExecutable());
+
+            // 7. File name mismatch triggers InvalidOperationException
+            Directory.CreateDirectory(tempDir);
+            string wrongNamePath = Path.Combine(tempDir, "WrongBrokerName.exe");
+            File.WriteAllText(wrongNamePath, "fake");
+            Environment.SetEnvironmentVariable("AIREPO_SECONDARY_WORKER_BROKER_EXE", wrongNamePath);
+            InvalidOperationException nameEx = Assert.Throws<InvalidOperationException>(
+                () => FindSecondaryWorkerBrokerExecutable());
+            Assert.Contains("file name mismatch", nameEx.Message, StringComparison.OrdinalIgnoreCase);
+
+            // 8. Missing .dll triggers FileNotFoundException
+            string correctExeName = OperatingSystem.IsWindows()
+                ? "AiRepoKit.CoordinationBroker.exe"
+                : "AiRepoKit.CoordinationBroker";
+            string stagedExePath = Path.Combine(tempDir, correctExeName);
+            File.WriteAllText(stagedExePath, "fake");
+            Environment.SetEnvironmentVariable("AIREPO_SECONDARY_WORKER_BROKER_EXE", stagedExePath);
+            FileNotFoundException dllEx = Assert.Throws<FileNotFoundException>(
+                () => FindSecondaryWorkerBrokerExecutable());
+            Assert.Contains("AiRepoKit.CoordinationBroker.dll", dllEx.Message, StringComparison.OrdinalIgnoreCase);
+
+            // 9. Missing .runtimeconfig.json triggers FileNotFoundException
+            string stagedDllPath = Path.Combine(tempDir, "AiRepoKit.CoordinationBroker.dll");
+            File.WriteAllText(stagedDllPath, "fake dll");
+            Environment.SetEnvironmentVariable("AIREPO_SECONDARY_WORKER_BROKER_EXE", stagedExePath);
+            FileNotFoundException rcEx = Assert.Throws<FileNotFoundException>(
+                () => FindSecondaryWorkerBrokerExecutable());
+            Assert.Contains("runtimeconfig.json", rcEx.Message, StringComparison.OrdinalIgnoreCase);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("AIREPO_SECONDARY_WORKER_BROKER_EXE", originalEnv);
+            try
+            {
+                if (Directory.Exists(tempDir))
+                {
+                    Directory.Delete(tempDir, recursive: true);
+                }
+            }
+            catch
+            {
+            }
+        }
+    }
+
+    [Fact]
+    public void Broker_CrossPrincipalIPC_SecondaryWorkerExecutableOverride_IntegrityAndTamperRejectionTests()
+    {
+        string? originalEnv = Environment.GetEnvironmentVariable("AIREPO_SECONDARY_WORKER_BROKER_EXE");
+        string canonicalExe = FindBrokerExecutable();
+        string canonicalDir = Path.GetDirectoryName(canonicalExe)
+            ?? throw new InvalidOperationException($"Could not determine directory for canonical broker: {canonicalExe}");
+
+        string tempStagingDir = Path.Combine(Path.GetTempPath(), "aik-broker-stage-integrity-" + Guid.NewGuid().ToString("N"));
+
+        try
+        {
+            Directory.CreateDirectory(tempStagingDir);
+            if (OperatingSystem.IsLinux())
+            {
+                File.SetUnixFileMode(tempStagingDir,
+                    UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+                    UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
+                    UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+            }
+
+            // Copy all required artifacts and directory structure from canonicalDir to tempStagingDir
+            string exeName = Path.GetFileName(canonicalExe);
+            string stagedExe = Path.Combine(tempStagingDir, exeName);
+
+            foreach (string dir in Directory.EnumerateDirectories(canonicalDir, "*", SearchOption.AllDirectories))
+            {
+                string relDir = Path.GetRelativePath(canonicalDir, dir);
+                string targetDir = Path.Combine(tempStagingDir, relDir);
+                Directory.CreateDirectory(targetDir);
+                if (OperatingSystem.IsLinux())
+                {
+                    File.SetUnixFileMode(targetDir,
+                        UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+                        UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
+                        UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+                }
+            }
+
+            foreach (string file in Directory.EnumerateFiles(canonicalDir, "*", SearchOption.AllDirectories))
+            {
+                string relFile = Path.GetRelativePath(canonicalDir, file);
+                string dest = Path.Combine(tempStagingDir, relFile);
+                File.Copy(file, dest, overwrite: true);
+
+                if (OperatingSystem.IsLinux())
+                {
+                    bool isExe = string.Equals(relFile, exeName, StringComparison.Ordinal);
+                    UnixFileMode fileMode = isExe
+                        ? (UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+                           UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
+                           UnixFileMode.OtherRead | UnixFileMode.OtherExecute)
+                        : (UnixFileMode.UserRead | UnixFileMode.UserWrite |
+                           UnixFileMode.GroupRead |
+                           UnixFileMode.OtherRead);
+                    File.SetUnixFileMode(dest, fileMode);
+                }
+            }
+
+            // 1. Clean genuine Release copy is accepted
+            Environment.SetEnvironmentVariable("AIREPO_SECONDARY_WORKER_BROKER_EXE", stagedExe);
+            string resolved = FindSecondaryWorkerBrokerExecutable();
+            Assert.Equal(stagedExe, resolved);
+
+            // 2. Tampered DLL is rejected
+            string stagedDll = Path.Combine(tempStagingDir, "AiRepoKit.CoordinationBroker.dll");
+            string canonicalDll = Path.Combine(canonicalDir, "AiRepoKit.CoordinationBroker.dll");
+            File.AppendAllText(stagedDll, "tampered_byte");
+            InvalidOperationException dllEx = Assert.Throws<InvalidOperationException>(
+                () => FindSecondaryWorkerBrokerExecutable());
+            Assert.Contains("hash does not match", dllEx.Message, StringComparison.OrdinalIgnoreCase);
+            File.Copy(canonicalDll, stagedDll, overwrite: true);
+            if (OperatingSystem.IsLinux())
+            {
+                File.SetUnixFileMode(stagedDll, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead | UnixFileMode.OtherRead);
+            }
+
+            // 3. Tampered executable is rejected
+            File.AppendAllText(stagedExe, "tampered_exe_byte");
+            InvalidOperationException exeEx = Assert.Throws<InvalidOperationException>(
+                () => FindSecondaryWorkerBrokerExecutable());
+            Assert.Contains("hash does not match", exeEx.Message, StringComparison.OrdinalIgnoreCase);
+            File.Copy(canonicalExe, stagedExe, overwrite: true);
+            if (OperatingSystem.IsLinux())
+            {
+                File.SetUnixFileMode(stagedExe,
+                    UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+                    UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
+                    UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+            }
+
+            // 4. Tampered config/deps is rejected
+            string stagedConfig = Path.Combine(tempStagingDir, "AiRepoKit.CoordinationBroker.runtimeconfig.json");
+            string canonicalConfig = Path.Combine(canonicalDir, "AiRepoKit.CoordinationBroker.runtimeconfig.json");
+            File.AppendAllText(stagedConfig, "\n// tampered");
+            InvalidOperationException cfgEx = Assert.Throws<InvalidOperationException>(
+                () => FindSecondaryWorkerBrokerExecutable());
+            Assert.Contains("hash does not match", cfgEx.Message, StringComparison.OrdinalIgnoreCase);
+            File.Copy(canonicalConfig, stagedConfig, overwrite: true);
+            if (OperatingSystem.IsLinux())
+            {
+                File.SetUnixFileMode(stagedConfig, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead | UnixFileMode.OtherRead);
+            }
+
+            // 5a. Unrecognized / injected .so file is rejected
+            string maliciousSo = Path.Combine(tempStagingDir, "libinjected.so");
+            File.WriteAllText(maliciousSo, "elf fake payload");
+            if (OperatingSystem.IsLinux())
+            {
+                File.SetUnixFileMode(maliciousSo, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead | UnixFileMode.OtherRead);
+            }
+            InvalidOperationException soEx = Assert.Throws<InvalidOperationException>(
+                () => FindSecondaryWorkerBrokerExecutable());
+            Assert.Contains("Unrecognized or unauthorized artifact", soEx.Message, StringComparison.OrdinalIgnoreCase);
+            File.Delete(maliciousSo);
+
+            // 5b. Unrecognized / injected config file is rejected
+            string unknownConf = Path.Combine(tempStagingDir, "unrecognized.conf");
+            File.WriteAllText(unknownConf, "setting = bad");
+            if (OperatingSystem.IsLinux())
+            {
+                File.SetUnixFileMode(unknownConf, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead | UnixFileMode.OtherRead);
+            }
+            InvalidOperationException confEx = Assert.Throws<InvalidOperationException>(
+                () => FindSecondaryWorkerBrokerExecutable());
+            Assert.Contains("Unrecognized or unauthorized artifact", confEx.Message, StringComparison.OrdinalIgnoreCase);
+            File.Delete(unknownConf);
+
+            // 5c. Unauthorized subdirectory is rejected
+            string unauthorizedSubdir = Path.Combine(tempStagingDir, "unauthorized_subdir");
+            Directory.CreateDirectory(unauthorizedSubdir);
+            if (OperatingSystem.IsLinux())
+            {
+                File.SetUnixFileMode(unauthorizedSubdir,
+                    UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+                    UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
+                    UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+            }
+            InvalidOperationException dirEx = Assert.Throws<InvalidOperationException>(
+                () => FindSecondaryWorkerBrokerExecutable());
+            Assert.Contains("Unrecognized or unauthorized directory", dirEx.Message, StringComparison.OrdinalIgnoreCase);
+            Directory.Delete(unauthorizedSubdir);
+
+            // 6. Linux permission checks: group/other writable directory or file is rejected,
+            //    and ancestor lacking traverse permission is rejected
+            if (OperatingSystem.IsLinux())
+            {
+                // 6a. Directory writable by other rejected
+                File.SetUnixFileMode(tempStagingDir,
+                    UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+                    UnixFileMode.OtherWrite);
+                InvalidOperationException dirPermEx = Assert.Throws<InvalidOperationException>(
+                    () => FindSecondaryWorkerBrokerExecutable());
+                Assert.Contains("permits group or other write access", dirPermEx.Message, StringComparison.OrdinalIgnoreCase);
+                File.SetUnixFileMode(tempStagingDir,
+                    UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+                    UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
+                    UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+
+                // 6b. File writable by other rejected
+                File.SetUnixFileMode(stagedExe,
+                    UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+                    UnixFileMode.OtherWrite);
+                InvalidOperationException filePermEx = Assert.Throws<InvalidOperationException>(
+                    () => FindSecondaryWorkerBrokerExecutable());
+                Assert.Contains("permits group or other write access", filePermEx.Message, StringComparison.OrdinalIgnoreCase);
+                File.SetUnixFileMode(stagedExe,
+                    UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+                    UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
+                    UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+
+                // 6c. Ancestor lacking traverse (execute) permission rejected
+                string ancestorParent = Path.Combine(Path.GetTempPath(), "aik-ancestor-test-" + Guid.NewGuid().ToString("N"));
+                string nestedStaging = Path.Combine(ancestorParent, "nested", "staging");
+                try
+                {
+                    Directory.CreateDirectory(nestedStaging);
+
+                    // Copy all required artifacts from tempStagingDir (which already has valid manifest) to nestedStaging
+                    foreach (string dir in Directory.EnumerateDirectories(tempStagingDir, "*", SearchOption.AllDirectories))
+                    {
+                        string relDir = Path.GetRelativePath(tempStagingDir, dir);
+                        string targetDir = Path.Combine(nestedStaging, relDir);
+                        Directory.CreateDirectory(targetDir);
+                        File.SetUnixFileMode(targetDir,
+                            UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+                            UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
+                            UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+                    }
+
+                    foreach (string file in Directory.EnumerateFiles(tempStagingDir, "*", SearchOption.AllDirectories))
+                    {
+                        string relFile = Path.GetRelativePath(tempStagingDir, file);
+                        string dest = Path.Combine(nestedStaging, relFile);
+                        File.Copy(file, dest, overwrite: true);
+                        bool isExe = string.Equals(relFile, exeName, StringComparison.Ordinal);
+                        UnixFileMode fileMode = isExe
+                            ? (UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+                               UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
+                               UnixFileMode.OtherRead | UnixFileMode.OtherExecute)
+                            : (UnixFileMode.UserRead | UnixFileMode.UserWrite |
+                               UnixFileMode.GroupRead |
+                               UnixFileMode.OtherRead);
+                        File.SetUnixFileMode(dest, fileMode);
+                    }
+
+                    // Set ancestorParent to mode 0700 (owner rwx, NO other execute/traverse!)
+                    File.SetUnixFileMode(ancestorParent, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+                    File.SetUnixFileMode(Path.Combine(ancestorParent, "nested"),
+                        UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+                        UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
+                        UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+                    File.SetUnixFileMode(nestedStaging,
+                        UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+                        UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
+                        UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+
+                    string nestedStagedExe = Path.Combine(nestedStaging, exeName);
+                    File.Copy(canonicalExe, nestedStagedExe, overwrite: true);
+                    File.SetUnixFileMode(nestedStagedExe,
+                        UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+                        UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
+                        UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+
+                    Environment.SetEnvironmentVariable("AIREPO_SECONDARY_WORKER_BROKER_EXE", nestedStagedExe);
+                    InvalidOperationException travEx = Assert.Throws<InvalidOperationException>(
+                        () => FindSecondaryWorkerBrokerExecutable());
+                    Assert.Contains("traverse", travEx.Message, StringComparison.OrdinalIgnoreCase);
+                }
+                finally
+                {
+                    Environment.SetEnvironmentVariable("AIREPO_SECONDARY_WORKER_BROKER_EXE", stagedExe);
+                    try
+                    {
+                        if (Directory.Exists(ancestorParent))
+                        {
+                            File.SetUnixFileMode(ancestorParent, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+                            Directory.Delete(ancestorParent, recursive: true);
+                        }
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+
+            // 7. Symlink rejection
+            string symlinkTarget = Path.Combine(tempStagingDir, "AiRepoKit.Execution.dll");
+            string canonicalTarget = Path.Combine(canonicalDir, "AiRepoKit.Execution.dll");
+            bool symlinkCreated = false;
+            try
+            {
+                File.Delete(symlinkTarget);
+                File.CreateSymbolicLink(symlinkTarget, canonicalTarget);
+                symlinkCreated = true;
+            }
+            catch
+            {
+                // Symlink creation may fail on Windows without SeCreateSymbolicLinkPrivilege
+                File.Copy(canonicalTarget, symlinkTarget, overwrite: true);
+            }
+
+            if (symlinkCreated)
+            {
+                InvalidOperationException symlinkEx = Assert.Throws<InvalidOperationException>(
+                    () => FindSecondaryWorkerBrokerExecutable());
+                Assert.Contains("symbolic link", symlinkEx.Message, StringComparison.OrdinalIgnoreCase);
+                File.Delete(symlinkTarget);
+                File.Copy(canonicalTarget, symlinkTarget, overwrite: true);
+                if (OperatingSystem.IsLinux())
+                {
+                    File.SetUnixFileMode(symlinkTarget, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead | UnixFileMode.OtherRead);
+                }
+            }
+
+            // 8. Optional PDB security validation
+            string stagedPdb = Path.Combine(tempStagingDir, "AiRepoKit.CoordinationBroker.pdb");
+            string canonicalPdb = Path.Combine(canonicalDir, "AiRepoKit.CoordinationBroker.pdb");
+
+            if (File.Exists(canonicalPdb) && File.Exists(stagedPdb))
+            {
+                // 8a. Tampered optional PDB is rejected
+                File.AppendAllText(stagedPdb, "tampered_pdb_byte");
+                InvalidOperationException pdbHashEx = Assert.Throws<InvalidOperationException>(
+                    () => FindSecondaryWorkerBrokerExecutable());
+                Assert.Contains("hash does not match", pdbHashEx.Message, StringComparison.OrdinalIgnoreCase);
+                File.Copy(canonicalPdb, stagedPdb, overwrite: true);
+                if (OperatingSystem.IsLinux())
+                {
+                    File.SetUnixFileMode(stagedPdb,
+                        UnixFileMode.UserRead | UnixFileMode.UserWrite |
+                        UnixFileMode.GroupRead | UnixFileMode.OtherRead);
+                }
+
+                // 8b. Insecure Linux permissions on optional PDB (group or other writable) is rejected
+                if (OperatingSystem.IsLinux())
+                {
+                    File.SetUnixFileMode(stagedPdb,
+                        UnixFileMode.UserRead | UnixFileMode.UserWrite |
+                        UnixFileMode.OtherWrite);
+                    InvalidOperationException pdbPermEx = Assert.Throws<InvalidOperationException>(
+                        () => FindSecondaryWorkerBrokerExecutable());
+                    Assert.Contains("permits group or other write access", pdbPermEx.Message, StringComparison.OrdinalIgnoreCase);
+
+                    File.SetUnixFileMode(stagedPdb,
+                        UnixFileMode.UserRead | UnixFileMode.UserWrite |
+                        UnixFileMode.GroupRead | UnixFileMode.OtherRead);
+                }
+
+                // 8c. Symbolic link optional PDB pointing to canonical file is rejected
+                bool pdbSymlinkCreated = false;
+                try
+                {
+                    File.Delete(stagedPdb);
+                    File.CreateSymbolicLink(stagedPdb, canonicalPdb);
+                    pdbSymlinkCreated = true;
+                }
+                catch
+                {
+                    // Symlink creation may fail on Windows without SeCreateSymbolicLinkPrivilege
+                    File.Copy(canonicalPdb, stagedPdb, overwrite: true);
+                }
+
+                if (pdbSymlinkCreated)
+                {
+                    InvalidOperationException pdbSymlinkEx = Assert.Throws<InvalidOperationException>(
+                        () => FindSecondaryWorkerBrokerExecutable());
+                    Assert.Contains("symbolic link", pdbSymlinkEx.Message, StringComparison.OrdinalIgnoreCase);
+
+                    File.Delete(stagedPdb);
+                    File.Copy(canonicalPdb, stagedPdb, overwrite: true);
+                    if (OperatingSystem.IsLinux())
+                    {
+                        File.SetUnixFileMode(stagedPdb,
+                            UnixFileMode.UserRead | UnixFileMode.UserWrite |
+                            UnixFileMode.GroupRead | UnixFileMode.OtherRead);
+                    }
+                }
+
+                // 8d. Optional PDB can be omitted completely without failing verification
+                File.Delete(stagedPdb);
+                string resolvedWithoutPdb = FindSecondaryWorkerBrokerExecutable();
+                Assert.Equal(stagedExe, resolvedWithoutPdb);
+
+                // Restore PDB
+                File.Copy(canonicalPdb, stagedPdb, overwrite: true);
+                if (OperatingSystem.IsLinux())
+                {
+                    File.SetUnixFileMode(stagedPdb,
+                        UnixFileMode.UserRead | UnixFileMode.UserWrite |
+                        UnixFileMode.GroupRead | UnixFileMode.OtherRead);
+                }
+            }
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("AIREPO_SECONDARY_WORKER_BROKER_EXE", originalEnv);
+            try
+            {
+                if (Directory.Exists(tempStagingDir))
+                {
+                    Directory.Delete(tempStagingDir, recursive: true);
+                }
+            }
+            catch
+            {
+            }
+        }
+    }
+
     [AttributeUsage(AttributeTargets.Method, AllowMultiple = false)]
     private sealed class ConditionalSecondaryWorkerFactAttribute : FactAttribute
     {
@@ -2211,7 +3283,7 @@ public sealed class WorkflowBrokerTests : IDisposable
         string? secondaryPassword,
         string? secondaryCommand)
     {
-        string brokerExe = FindBrokerExecutable();
+        string brokerExe = FindSecondaryWorkerBrokerExecutable();
         ProcessStartInfo psi = new();
 
         if (!string.IsNullOrWhiteSpace(secondaryCommand))
@@ -2328,7 +3400,7 @@ public sealed class WorkflowBrokerTests : IDisposable
         string? secondaryPassword,
         string? secondaryCommand)
     {
-        string brokerExe = FindBrokerExecutable();
+        string brokerExe = FindSecondaryWorkerBrokerExecutable();
         ProcessStartInfo psi = new();
 
         if (!string.IsNullOrWhiteSpace(secondaryCommand))
@@ -2499,6 +3571,15 @@ public sealed class WorkflowBrokerTests : IDisposable
         Assert.NotEqual(parentIdentity, probeResult.WorkerIdentity);
 
         string verifiedSecondaryPrincipal = probeResult.WorkerIdentity;
+
+        // On Windows, grant the verified secondary worker SID strictly minimal, non-inherited
+        // rights to inspect attributes and traverse storageRoot so Directory.Exists succeeds
+        // during worker bootstrap, without granting write, modify, delete, or child traversal.
+        if (OperatingSystem.IsWindows())
+        {
+            GrantMinimalSecondaryWorkerAccess(root, verifiedSecondaryPrincipal);
+            ValidateMinimalSecondaryWorkerAccess(root, paths.LocksDirectory, verifiedSecondaryPrincipal);
+        }
 
         // 2. Positive Control: Broker authorizes the verified secondary OS principal.
         // Secondary OS worker process executes, connects, acquires lease, and succeeds.
