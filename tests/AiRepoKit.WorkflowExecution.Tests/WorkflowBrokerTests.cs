@@ -3390,7 +3390,8 @@ public sealed class WorkflowBrokerTests : IDisposable
         string? WorkerIdentity,
         string? WorkerName,
         bool Success,
-        string? Error);
+        string? Error,
+        bool PipeConnectAccessDenied);
 
     private static ProcessWorkerResult ExecuteSecondaryWorkerProcess(
         string storageRoot,
@@ -3475,6 +3476,7 @@ public sealed class WorkflowBrokerTests : IDisposable
         string? workerName = null;
         bool workerAcquired = false;
         string? workerError = null;
+        bool pipeConnectAccessDenied = false;
 
         using (process)
         {
@@ -3501,6 +3503,10 @@ public sealed class WorkflowBrokerTests : IDisposable
                 {
                     workerAcquired = true;
                 }
+                else if (line.Equals("WORKER_PIPE_CONNECT_ACCESS_DENIED:0x80070005", StringComparison.Ordinal))
+                {
+                    pipeConnectAccessDenied = true;
+                }
                 else if (line.StartsWith("WORKER_REJECTED:", StringComparison.Ordinal))
                 {
                     workerError = line.Substring("WORKER_REJECTED:".Length);
@@ -3519,7 +3525,8 @@ public sealed class WorkflowBrokerTests : IDisposable
                 workerIdentity,
                 workerName,
                 workerAcquired,
-                workerError);
+                workerError,
+                pipeConnectAccessDenied);
         }
     }
 
@@ -3599,7 +3606,10 @@ public sealed class WorkflowBrokerTests : IDisposable
                 secondaryPassword,
                 secondaryCommand);
 
+            Assert.Equal(verifiedSecondaryPrincipal, positiveResult.WorkerIdentity);
+            Assert.Equal(0, positiveResult.ExitCode);
             Assert.True(positiveResult.Success, $"Secondary worker process failed authorized connection: {positiveResult.Error}");
+            Assert.False(positiveResult.PipeConnectAccessDenied);
             Assert.Equal(0, authorizedBroker.RejectedAuthenticationCount);
         }
 
@@ -3621,14 +3631,18 @@ public sealed class WorkflowBrokerTests : IDisposable
                 secondaryPassword,
                 secondaryCommand);
 
+            Assert.Equal(verifiedSecondaryPrincipal, negativeResult.WorkerIdentity);
+            Assert.Equal(1, negativeResult.ExitCode);
             Assert.False(negativeResult.Success, "Unauthorized secondary worker process must not succeed.");
             Assert.NotNull(negativeResult.Error);
             Assert.True(
                 rejectingBroker.RejectedAuthenticationCount > 0 ||
-                negativeResult.Error.Contains("Access is denied", StringComparison.OrdinalIgnoreCase) ||
-                negativeResult.Error.Contains("UnauthorizedAccess", StringComparison.OrdinalIgnoreCase) ||
-                negativeResult.Error.Contains("permission", StringComparison.OrdinalIgnoreCase),
-                $"Broker must record rejected authentication attempt or OS-level pipe DACL rejection. Error was: {negativeResult.Error}");
+                (OperatingSystem.IsWindows() && negativeResult.PipeConnectAccessDenied),
+                $"Broker must record rejected authentication or structured Windows pipe connection denial. " +
+                $"Identity: {negativeResult.WorkerIdentity}; ExitCode: {negativeResult.ExitCode}; " +
+                $"PipeConnectAccessDenied: {negativeResult.PipeConnectAccessDenied}; " +
+                $"RejectedAuthenticationCount: {rejectingBroker.RejectedAuthenticationCount}; " +
+                $"Error: {negativeResult.Error}");
         }
     }
 

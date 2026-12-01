@@ -134,6 +134,12 @@ public static class Program
             }
             catch (Exception ex)
             {
+                if (OperatingSystem.IsWindows() &&
+                    ex.Data[WorkflowBrokerClient.WindowsPipeConnectAccessDeniedKey] is true)
+                {
+                    Console.WriteLine("WORKER_PIPE_CONNECT_ACCESS_DENIED:0x80070005");
+                }
+
                 Console.Error.WriteLine($"WORKER_ERROR: {ex.Message}");
                 Console.WriteLine($"WORKER_REJECTED: {ex.Message}");
                 Console.Out.Flush();

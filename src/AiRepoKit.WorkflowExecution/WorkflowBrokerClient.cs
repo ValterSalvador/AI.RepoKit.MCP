@@ -144,6 +144,9 @@ internal sealed class WorkflowBrokerLeaseHandle : IAsyncDisposable, IDisposable
 
 internal sealed class WorkflowBrokerClient : IAsyncDisposable, IDisposable
 {
+    internal const string WindowsPipeConnectAccessDeniedKey =
+        "AiRepoKit.WindowsPipeConnectAccessDenied";
+
     private readonly WorkflowSchedulerPaths _paths;
     private readonly Stream _stream;
     private readonly SemaphoreSlim _sendGate = new(1, 1);
@@ -177,7 +180,18 @@ internal sealed class WorkflowBrokerClient : IAsyncDisposable, IDisposable
             using (CancellationTokenSource timeoutCts = new(TimeSpan.FromSeconds(5)))
             using (CancellationTokenSource linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken_, timeoutCts.Token))
             {
-                await pipeClient.ConnectAsync(linked.Token).ConfigureAwait(false);
+                try
+                {
+                    await pipeClient.ConnectAsync(linked.Token).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (
+                    (ex is UnauthorizedAccessException || ex is IOException) &&
+                    ex.HResult == unchecked((int)0x80070005))
+                {
+                    ex.Data[WindowsPipeConnectAccessDeniedKey] = true;
+                    pipeClient.Dispose();
+                    throw;
+                }
             }
 
             if (!WorkflowBrokerIpcTransport.VerifyServerIdentity(pipeClient, paths_, expectedServerIdentity_))
