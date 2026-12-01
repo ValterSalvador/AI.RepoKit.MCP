@@ -293,15 +293,14 @@ jobs:
             "S-1-5-4"        # INTERACTIVE
           )
 
-          $writeMask = [System.Security.AccessControl.FileSystemRights]::Write -bor
-                       [System.Security.AccessControl.FileSystemRights]::Modify -bor
+          $writeMask = [System.Security.AccessControl.FileSystemRights]::WriteData -bor
+                       [System.Security.AccessControl.FileSystemRights]::AppendData -bor
+                       [System.Security.AccessControl.FileSystemRights]::WriteExtendedAttributes -bor
+                       [System.Security.AccessControl.FileSystemRights]::WriteAttributes -bor
                        [System.Security.AccessControl.FileSystemRights]::Delete -bor
                        [System.Security.AccessControl.FileSystemRights]::DeleteSubdirectoriesAndFiles -bor
-                       [System.Security.AccessControl.FileSystemRights]::WriteAttributes -bor
-                       [System.Security.AccessControl.FileSystemRights]::WriteExtendedAttributes -bor
-                       [System.Security.AccessControl.FileSystemRights]::CreateFiles -bor
-                       [System.Security.AccessControl.FileSystemRights]::CreateDirectories -bor
-                       [System.Security.AccessControl.FileSystemRights]::FullControl
+                       [System.Security.AccessControl.FileSystemRights]::ChangePermissions -bor
+                       [System.Security.AccessControl.FileSystemRights]::TakeOwnership
 
           $allStagingItems = @(Get-Item -LiteralPath $stagingDir) + @(Get-ChildItem -LiteralPath $stagingDir -Recurse)
           foreach ($item in $allStagingItems) {
