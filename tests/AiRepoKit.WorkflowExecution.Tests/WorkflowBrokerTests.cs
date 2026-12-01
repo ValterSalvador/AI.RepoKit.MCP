@@ -1849,6 +1849,156 @@ public sealed class WorkflowBrokerTests : IDisposable
     // 15B. Direct Maintenance Release Without Reconciliation Fails Closed
     // =========================================================================
 
+    [Theory]
+    [InlineData("Normal")]
+    [InlineData("Unrestricted")]
+    [InlineData("ExclusiveMaintenance")]
+    public async Task Broker_ReleaseActionMustMatchLeaseKind(string mode_)
+    {
+        string root = this.CreateTempStorageRoot();
+        WorkflowSchedulerPaths paths = new(root);
+        WorkflowSchedulerDomainMetadata.InitializeOrValidate(
+            paths, new WorkflowSchedulerPolicy(4, allowUnrestrictedExecution_: true));
+
+        const string workflowId = "wf-release-kind";
+
+        if (mode_ == "ExclusiveMaintenance")
+        {
+            WorkflowSchedulerLeaseManifest quarantine = new(
+                workflowId,
+                WorkflowSchedulerLeaseState.Quarantined,
+                "old-token",
+                slot_: null,
+                "Normal",
+                [],
+                4);
+
+            WorkflowSchedulerLeaseManifest.WriteAtomic(
+                paths, quarantine, 4, domainLockHandle_: null);
+        }
+
+        await using WorkflowCoordinationBroker broker = new(
+            paths, maxConcurrentWorkflows_: 4, allowUnrestrictedExecution_: true);
+        await broker.StartAsync();
+
+        await using WorkflowBrokerClient client =
+            await WorkflowBrokerClient.ConnectAsync(paths);
+
+        string manifestPath = paths.GetActiveLeasePath(workflowId);
+
+        if (mode_ == "ExclusiveMaintenance")
+        {
+            await using WorkflowBrokerMaintenanceHandle maintenance =
+                await client.AcquireMaintenanceLeaseAsync(workflowId);
+
+            byte[] before = File.ReadAllBytes(manifestPath);
+
+            Exception? rejected = await Record.ExceptionAsync(
+                () => client.ReleaseLeaseAsync(workflowId, maintenance.OwnerToken));
+
+            Assert.True(
+                rejected is WorkflowBrokerException error &&
+                error.ErrorCode == WorkflowBrokerProtocol.ErrorCodeUnauthorized,
+                "LEASE_KIND_FENCE_EXPECTED_UNAUTHORIZED");
+
+            Assert.Equal(before, File.ReadAllBytes(manifestPath));
+
+            await using WorkflowBrokerClient other =
+                await WorkflowBrokerClient.ConnectAsync(paths);
+
+            WorkflowBrokerException blocked =
+                await Assert.ThrowsAsync<WorkflowBrokerException>(
+                    () => other.AcquireLeaseAsync(
+                        "wf-other",
+                        [new("logical:other", WorkflowResourceAccessKind.ExclusiveWrite)],
+                        "Normal"));
+
+            Assert.Equal(WorkflowBrokerProtocol.ErrorCodeConflict, blocked.ErrorCode);
+
+            WorkflowBrokerException incomplete =
+                await Assert.ThrowsAsync<WorkflowBrokerException>(
+                    () => maintenance.CompleteAsync());
+
+            Assert.Equal(WorkflowBrokerProtocol.ErrorCodeConflict, incomplete.ErrorCode);
+
+            WorkflowSchedulerLeaseManifest preserved =
+                WorkflowSchedulerLeaseManifest.ReadAndValidate(manifestPath, paths, 4);
+
+            Assert.Equal(WorkflowSchedulerLeaseState.MaintenanceInProgress, preserved.State);
+            return;
+        }
+
+        await using WorkflowBrokerLeaseHandle lease =
+            await client.AcquireLeaseAsync(
+                workflowId,
+                [new("logical:release-kind", WorkflowResourceAccessKind.ExclusiveWrite)],
+                mode_);
+
+        byte[] original = File.ReadAllBytes(manifestPath);
+
+        Exception? wrongRelease = await Record.ExceptionAsync(
+            () => client.ReleaseMaintenanceLeaseAsync(workflowId, lease.OwnerToken));
+
+        Assert.True(
+            wrongRelease is WorkflowBrokerException releaseError &&
+            releaseError.ErrorCode == WorkflowBrokerProtocol.ErrorCodeUnauthorized,
+            "LEASE_KIND_FENCE_EXPECTED_UNAUTHORIZED");
+
+        Assert.Equal(original, File.ReadAllBytes(manifestPath));
+
+        await lease.DisposeAsync();
+        Assert.False(File.Exists(manifestPath));
+    }
+
+    [Fact]
+    public async Task Broker_QuarantineRejectsWrongGenerationToken()
+    {
+        string root = this.CreateTempStorageRoot();
+        WorkflowSchedulerPaths paths = new(root);
+        WorkflowSchedulerDomainMetadata.InitializeOrValidate(
+            paths, new WorkflowSchedulerPolicy(4, allowUnrestrictedExecution_: true));
+
+        await using WorkflowCoordinationBroker broker = new(
+            paths, maxConcurrentWorkflows_: 4, allowUnrestrictedExecution_: true);
+        await broker.StartAsync();
+
+        await using WorkflowBrokerClient client =
+            await WorkflowBrokerClient.ConnectAsync(paths);
+
+        const string workflowId = "wf-quarantine-generation";
+
+        await using WorkflowBrokerLeaseHandle lease =
+            await client.AcquireLeaseAsync(
+                workflowId,
+                [new("logical:generation", WorkflowResourceAccessKind.ExclusiveWrite)],
+                "Normal");
+
+        string manifestPath = paths.GetActiveLeasePath(workflowId);
+        byte[] before = File.ReadAllBytes(manifestPath);
+
+        string invalidToken = Guid.NewGuid().ToString("N");
+        Assert.NotEqual(lease.OwnerToken, invalidToken);
+
+        Exception? rejected = await Record.ExceptionAsync(
+            () => client.QuarantineLeaseAsync(
+                workflowId, invalidToken, "Invalid generation regression"));
+
+        Assert.True(
+            rejected is WorkflowBrokerException error &&
+            error.ErrorCode == WorkflowBrokerProtocol.ErrorCodeUnauthorized,
+            "GENERATION_FENCE_EXPECTED_UNAUTHORIZED");
+
+        Assert.Equal(before, File.ReadAllBytes(manifestPath));
+
+        await client.QuarantineLeaseAsync(
+            workflowId, lease.OwnerToken, "Authorized quarantine");
+
+        WorkflowSchedulerLeaseManifest manifest =
+            WorkflowSchedulerLeaseManifest.ReadAndValidate(manifestPath, paths, 4);
+
+        Assert.Equal(WorkflowSchedulerLeaseState.Quarantined, manifest.State);
+    }
+
     [Fact]
     public async Task Broker_DirectMaintenanceReleaseWithoutReconciliation_FailsAndPreservesQuarantine()
     {

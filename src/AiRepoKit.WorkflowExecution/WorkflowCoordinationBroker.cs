@@ -1315,6 +1315,15 @@ internal sealed class WorkflowCoordinationBroker : IAsyncDisposable, IDisposable
                     "Unauthorized: Session does not hold an active lease.");
             }
 
+            if (!string.Equals(session_.ActiveLease.DomainMode, "Normal", StringComparison.Ordinal) &&
+                !string.Equals(session_.ActiveLease.DomainMode, "Unrestricted", StringComparison.Ordinal))
+            {
+                return WorkflowBrokerResponse.Error(
+                    request_.RequestId,
+                    WorkflowBrokerProtocol.ErrorCodeUnauthorized,
+                    "Unauthorized: ReleaseLease requires a normal or unrestricted execution lease.");
+            }
+
             int slot = session_.ActiveLease.Slot;
 
             // Durably delete active lease manifest first
@@ -1353,7 +1362,8 @@ internal sealed class WorkflowCoordinationBroker : IAsyncDisposable, IDisposable
         {
             if (!this._activeLeaseSessions.TryGetValue(request_.WorkflowId, out WorkflowBrokerSession? owningSession) ||
                 !ReferenceEquals(owningSession, session_) ||
-                session_.ActiveLease is null)
+                session_.ActiveLease is null ||
+                !string.Equals(session_.ActiveLease.OwnerToken, request_.OwnerToken, StringComparison.Ordinal))
             {
                 return WorkflowBrokerResponse.Error(
                     request_.RequestId,
@@ -1783,6 +1793,14 @@ internal sealed class WorkflowCoordinationBroker : IAsyncDisposable, IDisposable
                     request_.RequestId,
                     WorkflowBrokerProtocol.ErrorCodeUnauthorized,
                     "Unauthorized: Maintenance lease cannot be released by a different session or invalid owner token.");
+            }
+
+            if (!string.Equals(session_.ActiveLease.DomainMode, "ExclusiveMaintenance", StringComparison.Ordinal))
+            {
+                return WorkflowBrokerResponse.Error(
+                    request_.RequestId,
+                    WorkflowBrokerProtocol.ErrorCodeUnauthorized,
+                    "Unauthorized: ReleaseMaintenanceLease requires an exclusive maintenance lease.");
             }
 
             // Audit P09 reconciliation evidence before allowing lease release!
