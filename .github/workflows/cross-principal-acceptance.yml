@@ -172,7 +172,7 @@ jobs:
             Write-ProvLog "Created user '$userName' with SID '$createdUserSid'."
 
             # Add ephemeral user to BUILTIN\Users (S-1-5-32-545) for standard non-privileged logon rights
-            Add-LocalGroupMember -SID 'S-1-5-32-545' -Member $createdUser.SID -ErrorAction Stop
+            Add-LocalGroupMember -SID 'S-1-5-32-545' -Member $createdUser -ErrorAction Stop
             Write-ProvLog "Added '$userName' (SID: $createdUserSid) to standard BUILTIN\Users group (S-1-5-32-545)."
 
             # 5. Prepare staging directory: EXCLUSIVE CREATION (fails if path already exists)
