@@ -1,0 +1,1725 @@
+name: Cross-Principal Acceptance
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  acceptance:
+    name: Acceptance (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - windows-2025
+          - ubuntu-24.04
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Restore
+        run: dotnet restore
+
+      - name: Build
+        run: dotnet build -c Release --no-restore
+
+      # =================================================================
+      # WINDOWS-2025: Provisioning, Security Pre-checks & Isolation
+      # =================================================================
+      - name: Provision Windows Secondary Worker and Staging
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $artifactDir = Join-Path $env:GITHUB_WORKSPACE 'AcceptanceArtifacts_Windows'
+          New-Item -ItemType Directory -Path $artifactDir -Force | Out-Null
+          "AIK_ARTIFACT_DIR=$artifactDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          $provLog = Join-Path $artifactDir 'provision.log'
+
+          function Write-ProvLog {
+            param([string]$Message)
+            $line = "[$(Get-Date -Format 'yyyy-MM-ddTHH:mm:ssZ')] $Message"
+            Write-Host $line
+            Add-Content -LiteralPath $provLog -Value $line -Encoding utf8
+          }
+
+          function Get-NtfsFileId {
+            param([string]$Path)
+            $out = & fsutil.exe file queryfileid $Path 2>&1
+            if ($LASTEXITCODE -ne 0) {
+              throw "NTFS_FILEID_FAILED: fsutil file queryfileid failed for '$Path' (exit $LASTEXITCODE): $out"
+            }
+            $m = [regex]::Match(($out -join ' '), '0x[0-9a-fA-F]+')
+            if (-not $m.Success) {
+              throw "NTFS_FILEID_PARSE_FAILED: Could not extract hex file ID from fsutil output for '$Path': $out"
+            }
+            return $m.Value.ToLowerInvariant()
+          }
+
+          function Remove-OwnedDirectoryInStep {
+            param(
+              [string]$Path,
+              [string]$ExpectedPath,
+              [string]$ExpectedFileId,
+              [string]$ExpectedCtime,
+              [string]$RunnerSid
+            )
+            if (-not (Test-Path -LiteralPath $Path)) { return }
+            if ($Path -ne $ExpectedPath) { return }
+            $parent = Split-Path -Path $Path -Parent
+            if ($parent -ne 'C:\') { return }
+            $parentItem = Get-Item -LiteralPath $parent -Force
+            if (($parentItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { return }
+            $item = Get-Item -LiteralPath $Path -Force
+            if (-not $item.PSIsContainer) { return }
+            if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { return }
+            if ($item.FullName -ne $ExpectedPath) { return }
+            if ($item.CreationTimeUtc.Ticks.ToString() -ne $ExpectedCtime) { return }
+            $actualFileId = Get-NtfsFileId -Path $Path
+            if ($actualFileId -ne $ExpectedFileId) { return }
+            $ownerSid = (Get-Acl -LiteralPath $Path).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+            if ($ownerSid -ne $RunnerSid -and $ownerSid -ne 'S-1-5-32-544') { return }
+            $reparseChild = Get-ChildItem -LiteralPath $Path -Recurse -Force -ErrorAction SilentlyContinue |
+              Where-Object { ($_.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0 } |
+              Select-Object -First 1
+            if ($null -ne $reparseChild) { return }
+            Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction SilentlyContinue
+          }
+
+          # 1. Generate unique execution token and resource names
+          $runToken = [Guid]::NewGuid().ToString("N").Substring(0, 8).ToLowerInvariant()
+          $userName = "aik_w_$runToken"
+          $userComment = "aik_p12_$runToken"
+          $stagingDir = "C:\aik_staging_$runToken"
+          $scratchDir = "C:\aik_scratch_$runToken"
+          $currentSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+
+          Write-ProvLog "Initializing Windows ephemeral provisioning for token '$runToken' (Runner SID: $currentSid)"
+
+          # Export unique identifiers to GITHUB_ENV immediately BEFORE provisioning starts
+          "AIK_WINDOWS_TOKEN=$runToken" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "AIREPO_SECONDARY_WORKER_USER=$userName" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "AIK_WINDOWS_USER_COMMENT=$userComment" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "AIK_WINDOWS_STAGING=$stagingDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "AIK_WINDOWS_SCRATCH=$scratchDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "AIREPO_SECONDARY_WORKER_BROKER_EXE=$stagingDir\AiRepoKit.CoordinationBroker.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "AIREPO_TEST_SCRATCH_ROOT=$scratchDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+          # 2. Collision check: fail-closed if account or directories pre-exist
+          $existingUser = Get-LocalUser -Name $userName -ErrorAction SilentlyContinue
+          if ($null -ne $existingUser) {
+            throw "COLLISION_DETECTED: Account '$userName' already exists! Aborting fail-closed without modifying system state."
+          }
+          if (Test-Path -LiteralPath $stagingDir) {
+            throw "COLLISION_DETECTED: Staging directory '$stagingDir' already exists! Aborting fail-closed without modifying system state."
+          }
+          if (Test-Path -LiteralPath $scratchDir) {
+            throw "COLLISION_DETECTED: Scratch directory '$scratchDir' already exists! Aborting fail-closed without modifying system state."
+          }
+
+          # Verify trusted ancestor C:\ is not a ReparsePoint
+          $rootItem = Get-Item -LiteralPath 'C:\' -Force
+          if (($rootItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "UNTRUSTED_ANCESTOR: Volume root C:\ is a ReparsePoint! Aborting fail-closed."
+          }
+
+          # 3. Generate strong ephemeral password with cryptographically secure RNG (never logged, never passed via CLI argv)
+          $bytes = New-Object byte[] 24
+          [System.Security.Cryptography.RandomNumberGenerator]::Fill($bytes)
+          $b64Safe = ([Convert]::ToBase64String($bytes) -replace '[/+=]', 'x')
+          $secPassword = "P!$b64Safe" + 'Aa9#'
+
+          # Mask password in GitHub Actions logs immediately
+          Write-Host "::add-mask::$secPassword"
+          "AIREPO_SECONDARY_WORKER_PASSWORD=$secPassword" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+          # Track ownership strictly within this step: only true after verified creation
+          $userCreatedByThisStep = $false
+          $createdUserSid = $null
+          $stagingCreatedByThisStep = $false
+          $stagingFileId = $null
+          $stagingCtime = $null
+          $scratchCreatedByThisStep = $false
+          $scratchFileId = $null
+          $scratchCtime = $null
+
+          try {
+            # 4. Create ephemeral standard local user via LocalAccounts SecureString API (no argv password exposure)
+            Write-ProvLog "Creating ephemeral standard local user '$userName' with marker '$userComment'..."
+            $securePass = ConvertTo-SecureString -String $secPassword -AsPlainText -Force
+            $createdUser = New-LocalUser `
+              -Name $userName `
+              -Password $securePass `
+              -Description $userComment `
+              -PasswordNeverExpires `
+              -UserMayNotChangePassword `
+              -ErrorAction Stop
+
+            $createdUserSid = $createdUser.SID.Value
+            $userCreatedByThisStep = $true
+            "AIK_WINDOWS_USER_CREATED=true" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            "AIK_WINDOWS_USER_SID=$createdUserSid" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            Write-ProvLog "Created user '$userName' with SID '$createdUserSid'."
+
+            # Add ephemeral user to BUILTIN\Users (S-1-5-32-545) for standard non-privileged logon rights
+            Add-LocalGroupMember -SID 'S-1-5-32-545' -Member $createdUser.SID -ErrorAction Stop
+            Write-ProvLog "Added '$userName' (SID: $createdUserSid) to standard BUILTIN\Users group (S-1-5-32-545)."
+
+            # 5. Prepare staging directory: EXCLUSIVE CREATION (fails if path already exists)
+            $stagingItem = New-Item -ItemType Directory -Path $stagingDir -ErrorAction Stop
+            $stagingFileId = Get-NtfsFileId -Path $stagingDir
+            $stagingCtime = $stagingItem.CreationTimeUtc.Ticks.ToString()
+            $stagingCreatedByThisStep = $true
+            "AIK_WINDOWS_STAGING_CREATED=true" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            "AIK_WINDOWS_STAGING_FILEID=$stagingFileId" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            "AIK_WINDOWS_STAGING_CTIME=$stagingCtime" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            Write-ProvLog "Created staging directory '$stagingDir' (FileId=$stagingFileId, CtimeTicks=$stagingCtime)."
+
+            # Set restrictive ACL with controlled inheritance on empty staging directory BEFORE copying
+            & icacls.exe $stagingDir /inheritance:r | Out-Null
+            if ($LASTEXITCODE -ne 0) {
+              throw "NATIVE_COMMAND_FAILED: icacls /inheritance:r returned exit code $LASTEXITCODE."
+            }
+            & icacls.exe $stagingDir /grant:r "$($env:USERNAME):(OI)(CI)F" "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F" "$($userName):(OI)(CI)RX" | Out-Null
+            if ($LASTEXITCODE -ne 0) {
+              throw "NATIVE_COMMAND_FAILED: icacls grant returned exit code $LASTEXITCODE."
+            }
+
+            # Copy canonical Release build to staging directory - copied items inherit restrictive DACL
+            $canonicalDir = (Resolve-Path "src/AiRepoKit.CoordinationBroker/bin/Release/net10.0").Path
+            Write-ProvLog "Staging canonical build from '$canonicalDir' to '$stagingDir'..."
+            Copy-Item -Path "$canonicalDir\*" -Destination $stagingDir -Recurse -Force
+
+            # Ensure all child items strictly conform to inherited staging DACL
+            & icacls.exe "$stagingDir\*" /reset /t /c | Out-Null
+            if ($LASTEXITCODE -ne 0) {
+              throw "NATIVE_COMMAND_FAILED: icacls /reset /t returned exit code $LASTEXITCODE."
+            }
+
+            # 6. Prepare isolated scratch directory: EXCLUSIVE CREATION (fails if path already exists)
+            $scratchItem = New-Item -ItemType Directory -Path $scratchDir -ErrorAction Stop
+            $scratchFileId = Get-NtfsFileId -Path $scratchDir
+            $scratchCtime = $scratchItem.CreationTimeUtc.Ticks.ToString()
+            $scratchCreatedByThisStep = $true
+            "AIK_WINDOWS_SCRATCH_CREATED=true" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            "AIK_WINDOWS_SCRATCH_FILEID=$scratchFileId" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            "AIK_WINDOWS_SCRATCH_CTIME=$scratchCtime" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            Write-ProvLog "Created scratch directory '$scratchDir' (FileId=$scratchFileId, CtimeTicks=$scratchCtime)."
+
+            # Grant secondary worker strictly non-inherited RX on scratch root for traversal to protected storageRoot
+            & icacls.exe $scratchDir /inheritance:r | Out-Null
+            if ($LASTEXITCODE -ne 0) {
+              throw "NATIVE_COMMAND_FAILED: icacls /inheritance:r on scratch returned exit code $LASTEXITCODE."
+            }
+            & icacls.exe $scratchDir /grant:r "$($env:USERNAME):(OI)(CI)F" "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F" "$($userName):RX" | Out-Null
+            if ($LASTEXITCODE -ne 0) {
+              throw "NATIVE_COMMAND_FAILED: icacls grant on scratch returned exit code $LASTEXITCODE."
+            }
+          } catch {
+            Write-ProvLog "Provisioning failure detected: $_. Rolling back ONLY resources verified owned by this step..."
+            if ($scratchCreatedByThisStep) {
+              Remove-OwnedDirectoryInStep -Path $scratchDir -ExpectedPath "C:\aik_scratch_$runToken" -ExpectedFileId $scratchFileId -ExpectedCtime $scratchCtime -RunnerSid $currentSid
+            }
+            if ($stagingCreatedByThisStep) {
+              Remove-OwnedDirectoryInStep -Path $stagingDir -ExpectedPath "C:\aik_staging_$runToken" -ExpectedFileId $stagingFileId -ExpectedCtime $stagingCtime -RunnerSid $currentSid
+            }
+            if ($userCreatedByThisStep -and -not [string]::IsNullOrWhiteSpace($createdUserSid)) {
+              $u = Get-LocalUser -Name $userName -ErrorAction SilentlyContinue
+              if ($null -ne $u -and $u.SID.Value -eq $createdUserSid -and $u.Description -eq $userComment) {
+                Remove-LocalUser -SID $u.SID -ErrorAction SilentlyContinue
+              }
+            }
+            throw
+          }
+
+          Write-ProvLog "Windows secondary identity ($userName, SID=$createdUserSid), staging, and isolated scratch provisioned successfully."
+
+      - name: Verify Windows Secondary Identity and Effective Permissions
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $artifactDir = $env:AIK_ARTIFACT_DIR
+          $verifyLog = Join-Path $artifactDir 'preflight_verify.log'
+
+          function Write-VerifyLog {
+            param([string]$Message)
+            $line = "[$(Get-Date -Format 'yyyy-MM-ddTHH:mm:ssZ')] $Message"
+            Write-Host $line
+            Add-Content -LiteralPath $verifyLog -Value $line -Encoding utf8
+          }
+
+          $userName = $env:AIREPO_SECONDARY_WORKER_USER
+          $stagingDir = $env:AIK_WINDOWS_STAGING
+          $scratchDir = $env:AIK_WINDOWS_SCRATCH
+          $secPass = $env:AIREPO_SECONDARY_WORKER_PASSWORD
+          $runToken = $env:AIK_WINDOWS_TOKEN
+
+          # 1. Verify secondary SID is distinct from current runner identity
+          $workerAccount = New-Object System.Security.Principal.NTAccount($userName)
+          $workerSid = $workerAccount.Translate([System.Security.Principal.SecurityIdentifier]).Value
+          $currentSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+          Write-VerifyLog "Current Runner SID: $currentSid, Worker SID: $workerSid (User: $userName)"
+
+          if ($workerSid -eq $currentSid) {
+            throw "SECURITY CHECK FAILED: Secondary worker SID matches current runner SID!"
+          }
+          if ($workerSid -ne $env:AIK_WINDOWS_USER_SID) {
+            throw "SECURITY CHECK FAILED: Resolved worker SID '$workerSid' does not match provisioned SID '$($env:AIK_WINDOWS_USER_SID)'!"
+          }
+
+          # 2. Validate structural and effective DACL on staging root, subdirectories, and files
+          $stagingRootAcl = Get-Acl -LiteralPath $stagingDir
+          if (-not $stagingRootAcl.AreAccessRulesProtected) {
+            throw "SECURITY CHECK FAILED: Staging root inheritance from C:\ is not protected (disabled)!"
+          }
+
+          $unprivilegedSids = @(
+            $workerSid,
+            "S-1-1-0",       # Everyone
+            "S-1-5-11",      # Authenticated Users
+            "S-1-5-32-545",  # BUILTIN\Users
+            "S-1-5-4"        # INTERACTIVE
+          )
+
+          $writeMask = [System.Security.AccessControl.FileSystemRights]::Write -bor
+                       [System.Security.AccessControl.FileSystemRights]::Modify -bor
+                       [System.Security.AccessControl.FileSystemRights]::Delete -bor
+                       [System.Security.AccessControl.FileSystemRights]::DeleteSubdirectoriesAndFiles -bor
+                       [System.Security.AccessControl.FileSystemRights]::WriteAttributes -bor
+                       [System.Security.AccessControl.FileSystemRights]::WriteExtendedAttributes -bor
+                       [System.Security.AccessControl.FileSystemRights]::CreateFiles -bor
+                       [System.Security.AccessControl.FileSystemRights]::CreateDirectories -bor
+                       [System.Security.AccessControl.FileSystemRights]::FullControl
+
+          $allStagingItems = @(Get-Item -LiteralPath $stagingDir) + @(Get-ChildItem -LiteralPath $stagingDir -Recurse)
+          foreach ($item in $allStagingItems) {
+            $itemAcl = Get-Acl -LiteralPath $item.FullName
+            $itemRules = $itemAcl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])
+            foreach ($rule in $itemRules) {
+              if ($rule.AccessControlType -eq [System.Security.AccessControl.AccessControlType]::Allow) {
+                $ruleSid = $rule.IdentityReference.Value
+                if ($unprivilegedSids -contains $ruleSid) {
+                  $rights = $rule.FileSystemRights
+                  if (($rights -band $writeMask) -ne 0) {
+                    throw "SECURITY CHECK FAILED: Unprivileged SID '$ruleSid' has write/modify/delete rights on staged item '$($item.FullName)'!"
+                  }
+                }
+              }
+            }
+          }
+          Write-VerifyLog "Staging structural and effective DACL verified for $($allStagingItems.Count) items (worker, Everyone, Users denied write/modify/delete)."
+
+          # 3. Effective execution probe: start the staged broker under secondary identity credentials
+          Write-VerifyLog "Executing effective execution probe under secondary worker identity..."
+          $psi = New-Object System.Diagnostics.ProcessStartInfo
+          $psi.FileName = $env:AIREPO_SECONDARY_WORKER_BROKER_EXE
+          $psi.Arguments = "--probe-identity"
+          $psi.UserName = $userName
+          $psi.PasswordInClearText = $secPass
+          $psi.RedirectStandardOutput = $true
+          $psi.RedirectStandardError = $true
+          $psi.UseShellExecute = $false
+          $psi.CreateNoWindow = $true
+
+          $proc = New-Object System.Diagnostics.Process
+          $proc.StartInfo = $psi
+          try {
+            $started = $proc.Start()
+            if (-not $started) {
+              throw "SECURITY CHECK FAILED: Failed to start probe process under secondary identity."
+            }
+            $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
+            $stderrTask = $proc.StandardError.ReadToEndAsync()
+
+            $exitedInTime = $proc.WaitForExit(10000)
+            if (-not $exitedInTime) {
+              try { $proc.Kill($true) } catch {}
+              throw "PROCESS_TIMEOUT: Probe process exceeded timeout of 10000ms and was terminated."
+            }
+            $waitSuccess = [System.Threading.Tasks.Task]::WaitAll(@($stdoutTask, $stderrTask), 3000)
+            if (-not $waitSuccess) {
+              throw "PROCESS_OUTPUT_TIMEOUT: Reading output streams from probe process timed out after 3000ms."
+            }
+            $stdout = $stdoutTask.Result
+            $stderr = $stderrTask.Result
+            $probeExitCode = $proc.ExitCode
+          } finally {
+            $proc.Dispose()
+          }
+
+          Write-VerifyLog "Probe process exit code: $probeExitCode"
+          Write-VerifyLog "Probe stdout: $($stdout.Trim())"
+
+          if ($probeExitCode -ne 0) {
+            throw "SECURITY CHECK FAILED: Secondary worker probe exited with code $probeExitCode. Stderr: $stderr"
+          }
+
+          $identityLine = ($stdout -split "`r?`n") | Where-Object { $_ -like "WORKER_IDENTITY:*" } | Select-Object -First 1
+          if (-not $identityLine) {
+            throw "SECURITY CHECK FAILED: Probe output did not contain WORKER_IDENTITY line! Output: $stdout"
+          }
+
+          $payload = $identityLine.Substring("WORKER_IDENTITY:".Length)
+          $parts = $payload.Split(':', 2)
+          $probedSid = $parts[0]
+          $probedName = if ($parts.Length -gt 1) { $parts[1] } else { $null }
+
+          Write-VerifyLog "Probed SID: $probedSid, Probed Qualified Name: $probedName"
+
+          if ($probedSid -ne $workerSid) {
+            throw "SECURITY CHECK FAILED: Probed SID '$probedSid' does not match expected worker SID '$workerSid'!"
+          }
+
+          $probedUserOnly = if ($probedName -like "*\*") { $probedName.Split('\', 2)[1] } else { $probedName }
+          if ($probedUserOnly -ne $userName) {
+            throw "SECURITY CHECK FAILED: Probed user '$probedName' (unqualified: '$probedUserOnly') does not match expected '$userName'!"
+          }
+
+          # 4. Effective write denial proof:
+          # Test 4a: Secondary worker attempts to create a new file in staging
+          Write-VerifyLog "Testing write denial: secondary worker attempting new file creation in staging..."
+          $tamperNewFile = Join-Path $stagingDir "tamper_new_$runToken.tmp"
+          if (Test-Path -LiteralPath $tamperNewFile) {
+            throw "ENVIRONMENT_ERROR: Tamper test file '$tamperNewFile' unexpectedly pre-exists!"
+          }
+
+          $writeNewPsi = New-Object System.Diagnostics.ProcessStartInfo
+          $writeNewPsi.FileName = "$env:SystemRoot\System32\cmd.exe"
+          $writeNewPsi.Arguments = "/c echo tamper > `"$tamperNewFile`""
+          $writeNewPsi.UserName = $userName
+          $writeNewPsi.PasswordInClearText = $secPass
+          $writeNewPsi.RedirectStandardOutput = $true
+          $writeNewPsi.RedirectStandardError = $true
+          $writeNewPsi.UseShellExecute = $false
+          $writeNewPsi.CreateNoWindow = $true
+
+          $writeNewProc = New-Object System.Diagnostics.Process
+          $writeNewProc.StartInfo = $writeNewPsi
+          try {
+            $started = $writeNewProc.Start()
+            if (-not $started) {
+              throw "EXECUTION_FAILURE: Failed to start write-denial probe process for new file creation."
+            }
+            $stdoutTask = $writeNewProc.StandardOutput.ReadToEndAsync()
+            $stderrTask = $writeNewProc.StandardError.ReadToEndAsync()
+
+            $exited = $writeNewProc.WaitForExit(10000)
+            if (-not $exited) {
+              try { $writeNewProc.Kill($true) } catch {}
+              throw "PROCESS_TIMEOUT: Write-denial process timed out after 10000ms."
+            }
+            $waitSuccess = [System.Threading.Tasks.Task]::WaitAll(@($stdoutTask, $stderrTask), 3000)
+            if (-not $waitSuccess) {
+              throw "PROCESS_OUTPUT_TIMEOUT: Reading output streams from new file write-denial probe timed out after 3000ms."
+            }
+            $writeNewStderr = $stderrTask.Result
+            $writeNewExitCode = $writeNewProc.ExitCode
+          } finally {
+            $writeNewProc.Dispose()
+          }
+
+          Write-VerifyLog "New file write probe exit code: $writeNewExitCode, stderr: $($writeNewStderr.Trim())"
+
+          if ($writeNewExitCode -eq 0) {
+            throw "SECURITY_ISOLATION_FAILURE: Secondary worker command succeeded with exit code 0 when writing to staging!"
+          }
+          if ($writeNewStderr -notmatch "Access is denied|Acesso negado|denied|negad") {
+            throw "INCONCLUSIVE_EXECUTION: New file creation failed with code $writeNewExitCode, but stderr did not prove ACCESS_DENIED: '$writeNewStderr'"
+          }
+          if (Test-Path -LiteralPath $tamperNewFile) {
+            throw "SECURITY_ISOLATION_FAILURE: Secondary worker successfully created '$tamperNewFile' in staging directory!"
+          }
+          Write-VerifyLog "PASS: New file creation in staging was denied as expected with ACCESS_DENIED."
+
+          # Test 4b: Secondary worker attempts to modify an existing canonical file in staging
+          Write-VerifyLog "Testing write denial: secondary worker attempting modification of canonical file in staging..."
+          $canonicalConfigFile = Join-Path $stagingDir "AiRepoKit.CoordinationBroker.runtimeconfig.json"
+          if (-not (Test-Path -LiteralPath $canonicalConfigFile)) {
+            throw "ENVIRONMENT_ERROR: Canonical file '$canonicalConfigFile' not found in staging!"
+          }
+
+          $shaBefore = (Get-FileHash -LiteralPath $canonicalConfigFile -Algorithm SHA256).Hash
+          Write-VerifyLog "Canonical file SHA-256 before write attempt: $shaBefore"
+
+          $writeModPsi = New-Object System.Diagnostics.ProcessStartInfo
+          $writeModPsi.FileName = "$env:SystemRoot\System32\cmd.exe"
+          $writeModPsi.Arguments = "/c echo tamper >> `"$canonicalConfigFile`""
+          $writeModPsi.UserName = $userName
+          $writeModPsi.PasswordInClearText = $secPass
+          $writeModPsi.RedirectStandardOutput = $true
+          $writeModPsi.RedirectStandardError = $true
+          $writeModPsi.UseShellExecute = $false
+          $writeModPsi.CreateNoWindow = $true
+
+          $writeModProc = New-Object System.Diagnostics.Process
+          $writeModProc.StartInfo = $writeModPsi
+          try {
+            $started = $writeModProc.Start()
+            if (-not $started) {
+              throw "EXECUTION_FAILURE: Failed to start write-denial probe process for existing file modification."
+            }
+            $stdoutTask = $writeModProc.StandardOutput.ReadToEndAsync()
+            $stderrTask = $writeModProc.StandardError.ReadToEndAsync()
+
+            $exited = $writeModProc.WaitForExit(10000)
+            if (-not $exited) {
+              try { $writeModProc.Kill($true) } catch {}
+              throw "PROCESS_TIMEOUT: Modification probe process timed out after 10000ms."
+            }
+            $waitSuccess = [System.Threading.Tasks.Task]::WaitAll(@($stdoutTask, $stderrTask), 3000)
+            if (-not $waitSuccess) {
+              throw "PROCESS_OUTPUT_TIMEOUT: Reading output streams from canonical modification probe timed out after 3000ms."
+            }
+            $writeModStderr = $stderrTask.Result
+            $writeModExitCode = $writeModProc.ExitCode
+          } finally {
+            $writeModProc.Dispose()
+          }
+
+          Write-VerifyLog "Existing file mod probe exit code: $writeModExitCode, stderr: $($writeModStderr.Trim())"
+
+          if ($writeModExitCode -eq 0) {
+            throw "SECURITY_ISOLATION_FAILURE: Secondary worker command succeeded with exit code 0 when appending to canonical file!"
+          }
+          if ($writeModStderr -notmatch "Access is denied|Acesso negado|denied|negad") {
+            throw "INCONCLUSIVE_EXECUTION: File modification failed with code $writeModExitCode, but stderr did not prove ACCESS_DENIED: '$writeModStderr'"
+          }
+
+          $shaAfter = (Get-FileHash -LiteralPath $canonicalConfigFile -Algorithm SHA256).Hash
+          Write-VerifyLog "Canonical file SHA-256 after write attempt: $shaAfter"
+          if ($shaBefore -ne $shaAfter) {
+            throw "SECURITY_ISOLATION_FAILURE: Canonical file '$canonicalConfigFile' was modified! SHA-256 changed from $shaBefore to $shaAfter."
+          }
+          Write-VerifyLog "PASS: Modification of canonical file was denied as expected with ACCESS_DENIED and SHA-256 preserved."
+          Write-VerifyLog "Windows secondary identity effective execution and write denial verified successfully."
+
+      # =================================================================
+      # UBUNTU-24.04: Provisioning, Security Preflight & Isolation
+      # =================================================================
+      - name: Provision Linux Secondary Worker and Staging
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          ARTIFACT_DIR="${GITHUB_WORKSPACE}/AcceptanceArtifacts_Linux"
+          mkdir -p "$ARTIFACT_DIR"
+          echo "AIK_ARTIFACT_DIR=$ARTIFACT_DIR" >> "$GITHUB_ENV"
+          PROV_LOG="${ARTIFACT_DIR}/provision.log"
+
+          log_prov() {
+            echo "[$(date -u '+%Y-%m-%dT%H:%M:%SZ')] $*" | tee -a "$PROV_LOG"
+          }
+
+          verify_trusted_tmp_ancestor() {
+            [ ! -L "/tmp" ] && [ -d "/tmp" ] || return 1
+            [ "$(stat -c '%u' /tmp)" -eq 0 ] || return 1
+            local tmp_perm
+            tmp_perm=$(stat -c '%A' /tmp)
+            [[ "$tmp_perm" == *t || "$tmp_perm" == *T ]] || return 1
+            return 0
+          }
+
+          safe_remove_dir_in_step() {
+            local dir_path="$1"
+            local expected_dev_ino="$2"
+            local runner_uid="$3"
+            [ -n "$dir_path" ] && [ -n "$expected_dev_ino" ] || return 0
+            [ -e "$dir_path" ] || [ -L "$dir_path" ] || return 0
+            verify_trusted_tmp_ancestor || return 0
+            [ "$(dirname "$dir_path")" = "/tmp" ] || return 0
+            [ ! -L "$dir_path" ] && [ -d "$dir_path" ] || return 0
+            [ "$(stat -c '%u' "$dir_path" 2>/dev/null || echo -1)" -eq "$runner_uid" ] || return 0
+            [ "$(stat -c '%d:%i' "$dir_path" 2>/dev/null || echo '')" = "$expected_dev_ino" ] || return 0
+            rm -rf -- "$dir_path" || true
+          }
+
+          # 1. Generate unique execution token and resource names
+          RUN_TOKEN=$(cat /proc/sys/kernel/random/uuid | tr -d '-' | head -c 8 | tr '[:upper:]' '[:lower:]')
+          USER_NAME="aik_w_${RUN_TOKEN}"
+          USER_GECOS="aik_p12_${RUN_TOKEN}"
+          STAGING_DIR="/tmp/aik_staging_${RUN_TOKEN}"
+          DOTNET_STAGING_DIR="/tmp/aik_dotnet_${RUN_TOKEN}"
+          RUNNER_UID=$(id -u)
+
+          log_prov "Exporting unique identifiers for execution token '$RUN_TOKEN' (Runner UID: $RUNNER_UID)..."
+          echo "AIK_LINUX_TOKEN=$RUN_TOKEN" >> "$GITHUB_ENV"
+          echo "AIREPO_SECONDARY_WORKER_USER=$USER_NAME" >> "$GITHUB_ENV"
+          echo "AIK_LINUX_USER_GECOS=$USER_GECOS" >> "$GITHUB_ENV"
+          echo "AIK_LINUX_STAGING=$STAGING_DIR" >> "$GITHUB_ENV"
+          echo "AIK_LINUX_DOTNET_STAGING=$DOTNET_STAGING_DIR" >> "$GITHUB_ENV"
+
+          # Verify trusted /tmp ancestor before creating anything
+          if ! verify_trusted_tmp_ancestor; then
+            log_prov "UNTRUSTED_ANCESTOR: /tmp failed root/sticky/non-symlink verification! Aborting fail-closed."
+            exit 1
+          fi
+
+          # 2. Collision check: fail-closed if account or directories pre-exist
+          if id "$USER_NAME" >/dev/null 2>&1; then
+            log_prov "COLLISION_DETECTED: Account '$USER_NAME' already exists! Aborting fail-closed without modifying system state."
+            exit 1
+          fi
+          if [ -e "$STAGING_DIR" ] || [ -L "$STAGING_DIR" ]; then
+            log_prov "COLLISION_DETECTED: Staging directory '$STAGING_DIR' already exists! Aborting fail-closed without modifying system state."
+            exit 1
+          fi
+          if [ -e "$DOTNET_STAGING_DIR" ] || [ -L "$DOTNET_STAGING_DIR" ]; then
+            log_prov "COLLISION_DETECTED: Dotnet staging directory '$DOTNET_STAGING_DIR' already exists! Aborting fail-closed without modifying system state."
+            exit 1
+          fi
+
+          # Track ownership strictly within this step: only true after verified creation
+          USER_CREATED_BY_STEP=false
+          CREATED_WORKER_UID=""
+          STAGING_CREATED_BY_STEP=false
+          STAGING_DEV_INO=""
+          DOTNET_STAGING_CREATED_BY_STEP=false
+          DOTNET_STAGING_DEV_INO=""
+
+          cleanup_partial_provision_failure() {
+            local exit_code=$?
+            if [ $exit_code -ne 0 ]; then
+              log_prov "Provisioning failure (code $exit_code). Rolling back ONLY resources verified owned by this step..."
+              if [ "$DOTNET_STAGING_CREATED_BY_STEP" = "true" ]; then
+                safe_remove_dir_in_step "$DOTNET_STAGING_DIR" "$DOTNET_STAGING_DEV_INO" "$RUNNER_UID"
+              fi
+              if [ "$STAGING_CREATED_BY_STEP" = "true" ]; then
+                safe_remove_dir_in_step "$STAGING_DIR" "$STAGING_DEV_INO" "$RUNNER_UID"
+              fi
+              if [ "$USER_CREATED_BY_STEP" = "true" ] && [ -n "$CREATED_WORKER_UID" ]; then
+                local cur_uid cur_gecos
+                cur_uid=$(id -u "$USER_NAME" 2>/dev/null || echo 0)
+                cur_gecos=$(getent passwd "$USER_NAME" 2>/dev/null | cut -d: -f5 || echo '')
+                if [ "$cur_uid" -eq "$CREATED_WORKER_UID" ] && [ "$cur_uid" -ge 1000 ] && [ "$cur_gecos" = "$USER_GECOS" ]; then
+                  sudo userdel -r -f "$USER_NAME" || true
+                fi
+              fi
+            fi
+          }
+          trap cleanup_partial_provision_failure EXIT
+
+          # 3. Create ephemeral local user with unique run-bound GECOS comment
+          sudo useradd -m -s /bin/bash -c "$USER_GECOS" "$USER_NAME"
+          CREATED_WORKER_UID=$(id -u "$USER_NAME")
+          USER_CREATED_BY_STEP=true
+          echo "AIK_LINUX_USER_CREATED=true" >> "$GITHUB_ENV"
+          echo "AIK_LINUX_USER_UID=$CREATED_WORKER_UID" >> "$GITHUB_ENV"
+          log_prov "Provisioned '$USER_NAME' (UID: $CREATED_WORKER_UID, GECOS: $USER_GECOS, Runner UID: $RUNNER_UID)"
+
+          # 4. Prepare staging directory under /tmp: EXCLUSIVE CREATION without -p (fails on EEXIST)
+          mkdir "$STAGING_DIR"
+          STAGING_DEV_INO=$(stat -c '%d:%i' "$STAGING_DIR")
+          STAGING_CREATED_BY_STEP=true
+          echo "AIK_LINUX_STAGING_CREATED=true" >> "$GITHUB_ENV"
+          echo "AIK_LINUX_STAGING_DEV_INO=$STAGING_DEV_INO" >> "$GITHUB_ENV"
+          log_prov "Created staging directory '$STAGING_DIR' (dev:ino=$STAGING_DEV_INO)"
+
+          CANONICAL_DIR="$(pwd)/src/AiRepoKit.CoordinationBroker/bin/Release/net10.0"
+          log_prov "Staging canonical build from '$CANONICAL_DIR' to '$STAGING_DIR'..."
+          cp -r "$CANONICAL_DIR"/* "$STAGING_DIR"/
+
+          # Staging security: owned by runner, mode 0755, no group/other write permissions
+          chmod 0755 "$STAGING_DIR"
+          chmod -R go-w "$STAGING_DIR"
+          chmod 0755 "$STAGING_DIR/AiRepoKit.CoordinationBroker"
+
+          # 5. Resolve canonical physical path of dotnet considering symbolic links
+          DOTNET_BIN=$(which dotnet)
+          PHYSICAL_DOTNET_BIN=$(readlink -f "$DOTNET_BIN")
+          DOTNET_DIR=$(dirname "$PHYSICAL_DOTNET_BIN")
+
+          log_prov "Resolved physical .NET binary: $PHYSICAL_DOTNET_BIN"
+          log_prov "Resolved physical .NET directory: $DOTNET_DIR"
+
+          if [ ! -d "$DOTNET_DIR/host/fxr" ] || [ ! -d "$DOTNET_DIR/shared/Microsoft.NETCore.App" ]; then
+            if [ -n "${DOTNET_ROOT:-}" ] && [ -d "$DOTNET_ROOT/host/fxr" ] && [ -d "$DOTNET_ROOT/shared/Microsoft.NETCore.App" ]; then
+              DOTNET_DIR="$(readlink -f "$DOTNET_ROOT")"
+            else
+              log_prov "ERROR: Could not locate complete .NET runtime with hostfxr and shared dependencies!"
+              exit 1
+            fi
+          fi
+
+          if sudo -n -u "$USER_NAME" test -r "$DOTNET_DIR/dotnet" && \
+             sudo -n -u "$USER_NAME" test -x "$DOTNET_DIR/dotnet" && \
+             sudo -n -u "$USER_NAME" test -d "$DOTNET_DIR/host/fxr" && \
+             sudo -n -u "$USER_NAME" test -d "$DOTNET_DIR/shared/Microsoft.NETCore.App"; then
+            SEC_DOTNET_ROOT="$DOTNET_DIR"
+            log_prov "Using existing world-accessible .NET runtime at: $SEC_DOTNET_ROOT"
+          else
+            SEC_DOTNET_ROOT="$DOTNET_STAGING_DIR"
+            log_prov "Staging isolated .NET runtime to: $SEC_DOTNET_ROOT"
+            mkdir "$SEC_DOTNET_ROOT"
+            DOTNET_STAGING_DEV_INO=$(stat -c '%d:%i' "$SEC_DOTNET_ROOT")
+            DOTNET_STAGING_CREATED_BY_STEP=true
+            echo "AIK_LINUX_DOTNET_STAGING_CREATED=true" >> "$GITHUB_ENV"
+            echo "AIK_LINUX_DOTNET_STAGING_DEV_INO=$DOTNET_STAGING_DEV_INO" >> "$GITHUB_ENV"
+            log_prov "Created .NET staging directory '$SEC_DOTNET_ROOT' (dev:ino=$DOTNET_STAGING_DEV_INO)"
+
+            cp -r "$DOTNET_DIR"/* "$SEC_DOTNET_ROOT"/
+            chmod 0755 "$SEC_DOTNET_ROOT"
+            chmod -R go-w "$SEC_DOTNET_ROOT"
+          fi
+
+          # 6. Configure execution environment via sudo -n with minimal, explicit variables (no /etc/sudoers.d modification)
+          echo "AIREPO_SECONDARY_WORKER_COMMAND=sudo -n --preserve-env=DOTNET_ROOT,PATH -u $USER_NAME" >> "$GITHUB_ENV"
+          echo "AIREPO_SECONDARY_WORKER_BROKER_EXE=$STAGING_DIR/AiRepoKit.CoordinationBroker" >> "$GITHUB_ENV"
+          echo "DOTNET_ROOT=$SEC_DOTNET_ROOT" >> "$GITHUB_ENV"
+
+          trap - EXIT
+          log_prov "Linux secondary identity and staging provisioned successfully without modifying /etc/sudoers.d."
+
+      - name: Preflight Permissions and Identity Verification (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          ARTIFACT_DIR="${AIK_ARTIFACT_DIR}"
+          VERIFY_LOG="${ARTIFACT_DIR}/preflight_verify.log"
+          log_verify() {
+            echo "[$(date -u '+%Y-%m-%dT%H:%M:%SZ')] $*" | tee -a "$VERIFY_LOG"
+          }
+
+          USER_NAME="$AIREPO_SECONDARY_WORKER_USER"
+          STAGING_DIR="$AIK_LINUX_STAGING"
+
+          # 1. Verify identity distinction
+          RUNNER_UID=$(id -u)
+          WORKER_UID=$(sudo -n -u "$USER_NAME" id -u)
+          log_verify "Runner UID: $RUNNER_UID, Secondary Worker UID: $WORKER_UID (User: $USER_NAME)"
+          if [ "$RUNNER_UID" -eq "$WORKER_UID" ]; then
+            log_verify "SECURITY CHECK FAILED: Secondary worker UID matches runner UID!"
+            exit 1
+          fi
+          if [ "$WORKER_UID" -ne "$AIK_LINUX_USER_UID" ]; then
+            log_verify "SECURITY CHECK FAILED: Worker UID '$WORKER_UID' does not match provisioned UID '$AIK_LINUX_USER_UID'!"
+            exit 1
+          fi
+
+          # 2. Verify staging executable, intact and not writable by secondary worker
+          if ! sudo -n -u "$USER_NAME" test -x "$STAGING_DIR/AiRepoKit.CoordinationBroker"; then
+            log_verify "SECURITY CHECK FAILED: Staging broker executable is not executable by secondary worker!"
+            exit 1
+          fi
+
+          if sudo -n -u "$USER_NAME" test -w "$STAGING_DIR"; then
+            log_verify "SECURITY CHECK FAILED: Staging directory is writable by secondary worker!"
+            exit 1
+          fi
+
+          if sudo -n -u "$USER_NAME" touch "$STAGING_DIR/tamper_probe" 2>/dev/null; then
+            log_verify "SECURITY CHECK FAILED: Secondary worker was able to write new file to staging directory!"
+            exit 1
+          fi
+
+          CANONICAL_CONFIG="$STAGING_DIR/AiRepoKit.CoordinationBroker.runtimeconfig.json"
+          SHA_BEFORE=$(sha256sum "$CANONICAL_CONFIG" | cut -d' ' -f1)
+          if echo "tamper" | sudo -n -u "$USER_NAME" tee -a "$CANONICAL_CONFIG" >/dev/null 2>&1; then
+            log_verify "SECURITY CHECK FAILED: Secondary worker was able to append to canonical configuration file!"
+            exit 1
+          fi
+          SHA_AFTER=$(sha256sum "$CANONICAL_CONFIG" | cut -d' ' -f1)
+          log_verify "Canonical file SHA-256 before=$SHA_BEFORE after=$SHA_AFTER"
+          if [ "$SHA_BEFORE" != "$SHA_AFTER" ]; then
+            log_verify "SECURITY CHECK FAILED: Canonical configuration file SHA-256 altered after write attempt!"
+            exit 1
+          fi
+          log_verify "Linux staging write denial verified for new files and canonical modification."
+
+          # 3. Real process execution probe under secondary UID with timeout
+          PROBE_OUTPUT=$(timeout 10s sudo -n --preserve-env=DOTNET_ROOT,PATH -u "$USER_NAME" "$STAGING_DIR/AiRepoKit.CoordinationBroker" --probe-identity)
+          log_verify "Probe Output: $PROBE_OUTPUT"
+          if ! echo "$PROBE_OUTPUT" | grep -q "WORKER_IDENTITY:$WORKER_UID:$USER_NAME"; then
+            log_verify "SECURITY CHECK FAILED: Probe identity does not match expected UID $WORKER_UID!"
+            exit 1
+          fi
+
+          # 4. Preflight traversal permissions (mode 0711) and metadata protection
+          PREFLIGHT_ROOT=$(mktemp -d -t aik-preflight-traversal-XXXXXX)
+          PREFLIGHT_DEV_INO=$(stat -c '%d:%i' "$PREFLIGHT_ROOT")
+          echo "AIK_LINUX_PREFLIGHT_ROOT=$PREFLIGHT_ROOT" >> "$GITHUB_ENV"
+          echo "AIK_LINUX_PREFLIGHT_DEV_INO=$PREFLIGHT_DEV_INO" >> "$GITHUB_ENV"
+          log_verify "Created preflight traversal dir '$PREFLIGHT_ROOT' (dev:ino=$PREFLIGHT_DEV_INO)"
+
+          cleanup_preflight_root() {
+            if [ -n "${PREFLIGHT_ROOT:-}" ] && [ -n "${PREFLIGHT_DEV_INO:-}" ] && [ -e "$PREFLIGHT_ROOT" ]; then
+              if [ ! -L "/tmp" ] && [ -d "/tmp" ] && [ "$(stat -c '%u' /tmp)" -eq 0 ] && \
+                 [ "$(dirname "$PREFLIGHT_ROOT")" = "/tmp" ] && [ ! -L "$PREFLIGHT_ROOT" ] && [ -d "$PREFLIGHT_ROOT" ] && \
+                 [ "$(stat -c '%u' "$PREFLIGHT_ROOT" 2>/dev/null || echo -1)" -eq "$RUNNER_UID" ] && \
+                 [ "$(stat -c '%d:%i' "$PREFLIGHT_ROOT" 2>/dev/null || echo '')" = "$PREFLIGHT_DEV_INO" ]; then
+                rm -rf -- "$PREFLIGHT_ROOT"
+              fi
+            fi
+          }
+          trap cleanup_preflight_root EXIT
+
+          chmod 0711 "$PREFLIGHT_ROOT"
+          mkdir -p "$PREFLIGHT_ROOT/ipc" "$PREFLIGHT_ROOT/locks"
+          chmod 0755 "$PREFLIGHT_ROOT/ipc"
+          chmod 0700 "$PREFLIGHT_ROOT/locks"
+
+          if ! sudo -n -u "$USER_NAME" test -d "$PREFLIGHT_ROOT/ipc"; then
+            log_verify "SECURITY PREFLIGHT FAILED: Secondary worker cannot traverse 0711 storageRoot to reach ipc/!"
+            exit 1
+          fi
+          if sudo -n -u "$USER_NAME" touch "$PREFLIGHT_ROOT/tamper_root" 2>/dev/null; then
+            log_verify "SECURITY PREFLIGHT FAILED: Secondary worker was able to write to storageRoot!"
+            exit 1
+          fi
+          if sudo -n -u "$USER_NAME" touch "$PREFLIGHT_ROOT/locks/tamper_lock" 2>/dev/null; then
+            log_verify "SECURITY PREFLIGHT FAILED: Secondary worker was able to write to locks directory!"
+            exit 1
+          fi
+          if sudo -n -u "$USER_NAME" ls "$PREFLIGHT_ROOT/locks" 2>/dev/null; then
+            log_verify "SECURITY PREFLIGHT FAILED: Secondary worker was able to list locks directory!"
+            exit 1
+          fi
+
+          log_verify "Linux secondary identity preflight permissions verified successfully."
+
+      # =================================================================
+      # WINDOWS EXECUTION: Exactly 1 Test, 1 Passed, 0 Failed, 0 Skipped
+      # =================================================================
+      - name: Execute Genuine Cross-Principal Test (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $artifactDir = $env:AIK_ARTIFACT_DIR
+          $execLog = Join-Path $artifactDir 'test_execution.log'
+          $testFilter = "FullyQualifiedName=AiRepoKit.WorkflowExecution.Tests.WorkflowBrokerTests.Broker_CrossPrincipalIPC_OSLevelDifferentPrincipal_GenuineExecutionOrMarkNotExecuted"
+          $trxFile = Join-Path $artifactDir "cross_principal_acceptance.trx"
+
+          function Write-ExecLog {
+            param([string]$Message)
+            $line = "[$(Get-Date -Format 'yyyy-MM-ddTHH:mm:ssZ')] $Message"
+            Write-Host $line
+            Add-Content -LiteralPath $execLog -Value $line -Encoding utf8
+          }
+
+          Write-ExecLog "Running genuine cross-principal test with filter: $testFilter"
+          Write-ExecLog "Artifact and TRX directory: $artifactDir"
+
+          $ErrorActionPreference = 'Continue'
+          $testOutput = & dotnet test tests/AiRepoKit.WorkflowExecution.Tests/AiRepoKit.WorkflowExecution.Tests.csproj `
+            -c Release `
+            --no-build `
+            --filter $testFilter `
+            --results-directory $artifactDir `
+            --logger "trx;LogFileName=cross_principal_acceptance.trx" `
+            --logger "console;verbosity=detailed" 2>&1
+          $testExitCode = $LASTEXITCODE
+          $ErrorActionPreference = 'Stop'
+
+          $testOutput | ForEach-Object {
+            $s = $_.ToString()
+            Write-Host $s
+            Add-Content -LiteralPath $execLog -Value $s -Encoding utf8
+          }
+
+          if ($testExitCode -ne 0) {
+            throw "TEST_EXECUTION_FAILED: dotnet test returned exit code $testExitCode."
+          }
+
+          if (-not (Test-Path -LiteralPath $trxFile)) {
+            throw "TRX_NOT_FOUND: Test result file '$trxFile' was not found in directory '$artifactDir'!"
+          }
+
+          [xml]$trx = Get-Content -LiteralPath $trxFile
+          $counters = $trx.TestRun.ResultSummary.Counters
+          $total = [int]$counters.total
+          $executed = [int]$counters.executed
+          $passed = [int]$counters.passed
+          $failed = [int]$counters.failed
+          $notExecuted = [int]$counters.notExecuted
+
+          Write-ExecLog "Test Run Counters: Total=$total, Executed=$executed, Passed=$passed, Failed=$failed, NotExecuted=$notExecuted"
+
+          if ($total -ne 1) {
+            throw "SECURITY GATE FAILURE: Expected exactly 1 test total, got $total."
+          }
+          if ($executed -ne 1) {
+            throw "SECURITY GATE FAILURE: Expected exactly 1 test executed, got $executed."
+          }
+          if ($passed -ne 1) {
+            throw "SECURITY GATE FAILURE: Expected exactly 1 passed test, got $passed."
+          }
+          if ($failed -ne 0) {
+            throw "SECURITY GATE FAILURE: Expected 0 failed tests, got $failed."
+          }
+          if ($notExecuted -ne 0) {
+            throw "SECURITY GATE FAILURE: Expected 0 notExecuted/skipped tests, got $notExecuted."
+          }
+
+          $results = @($trx.TestRun.Results.UnitTestResult)
+          if ($results.Count -ne 1) {
+            throw "SECURITY GATE FAILURE: Expected exactly 1 UnitTestResult in TRX, got $($results.Count)."
+          }
+          $unitTestResult = $results[0]
+          $expectedTestName = "AiRepoKit.WorkflowExecution.Tests.WorkflowBrokerTests.Broker_CrossPrincipalIPC_OSLevelDifferentPrincipal_GenuineExecutionOrMarkNotExecuted"
+          Write-ExecLog "TRX UnitTestResult: testName='$($unitTestResult.testName)', outcome='$($unitTestResult.outcome)'"
+          if ($unitTestResult.testName -notlike "*$expectedTestName*") {
+            throw "SECURITY GATE FAILURE: Executed test was '$($unitTestResult.testName)', expected '$expectedTestName'."
+          }
+          if ($unitTestResult.outcome -ne "Passed") {
+            throw "SECURITY GATE FAILURE: Test outcome was '$($unitTestResult.outcome)', expected 'Passed'."
+          }
+
+          $trxSha = (Get-FileHash -LiteralPath $trxFile -Algorithm SHA256).Hash
+          Write-ExecLog "TRX SHA-256: $trxSha"
+          Write-ExecLog "SUCCESS: Windows genuine cross-principal test passed (1/1 passed, 0 failed, 0 notExecuted)."
+
+      # =================================================================
+      # LINUX EXECUTION: Exactly 1 Test, 1 Passed, 0 Failed, 0 Skipped
+      # =================================================================
+      - name: Execute Genuine Cross-Principal Test (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          ARTIFACT_DIR="${AIK_ARTIFACT_DIR}"
+          EXEC_LOG="${ARTIFACT_DIR}/test_execution.log"
+          log_exec() {
+            echo "[$(date -u '+%Y-%m-%dT%H:%M:%SZ')] $*" | tee -a "$EXEC_LOG"
+          }
+
+          umask 0066
+
+          TEST_FILTER="FullyQualifiedName=AiRepoKit.WorkflowExecution.Tests.WorkflowBrokerTests.Broker_CrossPrincipalIPC_OSLevelDifferentPrincipal_GenuineExecutionOrMarkNotExecuted"
+          TRX_FILE="${ARTIFACT_DIR}/cross_principal_acceptance.trx"
+
+          log_exec "Running genuine cross-principal test with filter: $TEST_FILTER"
+          log_exec "Artifact and TRX directory: $ARTIFACT_DIR"
+
+          set +e
+          dotnet test tests/AiRepoKit.WorkflowExecution.Tests/AiRepoKit.WorkflowExecution.Tests.csproj \
+            -c Release \
+            --no-build \
+            --filter "$TEST_FILTER" \
+            --results-directory "$ARTIFACT_DIR" \
+            --logger "trx;LogFileName=cross_principal_acceptance.trx" \
+            --logger "console;verbosity=detailed" 2>&1 | tee -a "$EXEC_LOG"
+          TEST_EXIT_CODE=${PIPESTATUS[0]}
+          set -e
+
+          if [ $TEST_EXIT_CODE -ne 0 ]; then
+            log_exec "TEST_EXECUTION_FAILED: dotnet test returned exit code $TEST_EXIT_CODE."
+            exit $TEST_EXIT_CODE
+          fi
+
+          if [ ! -f "$TRX_FILE" ]; then
+            log_exec "TRX_NOT_FOUND: Test result file '$TRX_FILE' was not found in directory '$ARTIFACT_DIR'!"
+            exit 1
+          fi
+
+          chmod 0644 "$TRX_FILE" "$EXEC_LOG"
+
+          log_exec "Auditing TRX result file via Python xml.etree.ElementTree: $TRX_FILE"
+          AUDIT_SCRIPT='
+          import sys
+          import xml.etree.ElementTree as ET
+
+          trx_path = sys.argv[1]
+          expected_test = "AiRepoKit.WorkflowExecution.Tests.WorkflowBrokerTests.Broker_CrossPrincipalIPC_OSLevelDifferentPrincipal_GenuineExecutionOrMarkNotExecuted"
+
+          try:
+              tree = ET.parse(trx_path)
+              root = tree.getroot()
+          except Exception as e:
+              print(f"TRX_PARSE_ERROR: Failed to parse XML: {e}", file=sys.stderr)
+              sys.exit(1)
+
+          expected_ns = "http://microsoft.com/schemas/VisualStudio/TeamTest/2010"
+          if not root.tag.startswith("{"):
+              print(f"SECURITY GATE FAILURE: TRX root element lacks XML namespace: {root.tag}", file=sys.stderr)
+              sys.exit(1)
+          ns_uri = root.tag.split("}")[0].strip("{")
+          if ns_uri != expected_ns:
+              print(f"SECURITY GATE FAILURE: TRX namespace mismatch: got \"{ns_uri}\", expected \"{expected_ns}\"", file=sys.stderr)
+              sys.exit(1)
+
+          ns = {"t": expected_ns}
+          counters_elem = root.find("t:ResultSummary/t:Counters", ns)
+          if counters_elem is None:
+              print("SECURITY GATE FAILURE: ResultSummary/Counters element not found in TRX!", file=sys.stderr)
+              sys.exit(1)
+
+          try:
+              total = int(counters_elem.attrib.get("total", "-1"))
+              executed = int(counters_elem.attrib.get("executed", "-1"))
+              passed = int(counters_elem.attrib.get("passed", "-1"))
+              failed = int(counters_elem.attrib.get("failed", "-1"))
+              not_executed = int(counters_elem.attrib.get("notExecuted", "-1"))
+          except ValueError as e:
+              print(f"SECURITY GATE FAILURE: Failed to parse integer counters: {e}", file=sys.stderr)
+              sys.exit(1)
+
+          print(f"Test Run Counters: Total={total}, Executed={executed}, Passed={passed}, Failed={failed}, NotExecuted={not_executed}")
+
+          if total != 1:
+              print(f"SECURITY GATE FAILURE: Expected total=1, got {total}", file=sys.stderr)
+              sys.exit(1)
+          if executed != 1:
+              print(f"SECURITY GATE FAILURE: Expected executed=1, got {executed}", file=sys.stderr)
+              sys.exit(1)
+          if passed != 1:
+              print(f"SECURITY GATE FAILURE: Expected passed=1, got {passed}", file=sys.stderr)
+              sys.exit(1)
+          if failed != 0:
+              print(f"SECURITY GATE FAILURE: Expected failed=0, got {failed}", file=sys.stderr)
+              sys.exit(1)
+          if not_executed != 0:
+              print(f"SECURITY GATE FAILURE: Expected notExecuted=0, got {not_executed}", file=sys.stderr)
+              sys.exit(1)
+
+          results = root.findall("t:Results/t:UnitTestResult", ns)
+          if len(results) != 1:
+              print(f"SECURITY GATE FAILURE: Expected exactly 1 UnitTestResult element, found {len(results)}", file=sys.stderr)
+              sys.exit(1)
+
+          res = results[0]
+          test_name = res.attrib.get("testName", "")
+          outcome = res.attrib.get("outcome", "")
+
+          print(f"TRX UnitTestResult: testName=\"{test_name}\", outcome=\"{outcome}\"")
+
+          if expected_test not in test_name:
+              print(f"SECURITY GATE FAILURE: Test name mismatch! Expected \"{expected_test}\" in \"{test_name}\"", file=sys.stderr)
+              sys.exit(1)
+
+          if outcome != "Passed":
+              print(f"SECURITY GATE FAILURE: Test outcome was \"{outcome}\", expected \"Passed\"!", file=sys.stderr)
+              sys.exit(1)
+
+          print("TRX verification successful: 1/1 passed, 0 failed, 0 notExecuted.")
+          '
+
+          echo "$AUDIT_SCRIPT" | python3 -c "import sys, textwrap; exec(textwrap.dedent(sys.stdin.read()))" "$TRX_FILE" 2>&1 | tee -a "$EXEC_LOG"
+
+          TRX_SHA=$(sha256sum "$TRX_FILE" | cut -d' ' -f1)
+          log_exec "TRX SHA-256: $TRX_SHA"
+          log_exec "SUCCESS: Linux genuine cross-principal test passed (1/1 passed, 0 failed, 0 notExecuted)."
+
+      # =================================================================
+      # CLEANUP: Ephemeral Accounts & Staging (Zero Persistence + Strict Ownership)
+      # =================================================================
+      - name: Cleanup Ephemeral Identity and Staging (Windows)
+        if: always() && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cleanupFailures = [System.Collections.Generic.List[string]]::new()
+
+          $artifactDir = if (-not [string]::IsNullOrWhiteSpace($env:AIK_ARTIFACT_DIR)) {
+            $env:AIK_ARTIFACT_DIR
+          } else {
+            Join-Path $env:GITHUB_WORKSPACE 'AcceptanceArtifacts_Windows'
+          }
+          New-Item -ItemType Directory -Path $artifactDir -Force | Out-Null
+          $cleanupLog = Join-Path $artifactDir 'cleanup.log'
+
+          function Write-CleanupLog {
+            param([string]$Message)
+            $line = "[$(Get-Date -Format 'yyyy-MM-ddTHH:mm:ssZ')] $Message"
+            Write-Host $line
+            Add-Content -LiteralPath $cleanupLog -Value $line -Encoding utf8
+          }
+
+          function Get-NtfsFileId {
+            param([string]$Path)
+            $out = & fsutil.exe file queryfileid $Path 2>&1
+            if ($LASTEXITCODE -ne 0) {
+              throw "NTFS_FILEID_FAILED: fsutil failed for '$Path' (exit $LASTEXITCODE): $out"
+            }
+            $m = [regex]::Match(($out -join ' '), '0x[0-9a-fA-F]+')
+            if (-not $m.Success) {
+              throw "NTFS_FILEID_PARSE_FAILED: Could not parse file ID for '$Path': $out"
+            }
+            return $m.Value.ToLowerInvariant()
+          }
+
+          $runToken = $env:AIK_WINDOWS_TOKEN
+          $userName = $env:AIREPO_SECONDARY_WORKER_USER
+          $userComment = $env:AIK_WINDOWS_USER_COMMENT
+          $expectedUserSid = $env:AIK_WINDOWS_USER_SID
+          $stagingDir = $env:AIK_WINDOWS_STAGING
+          $scratchDir = $env:AIK_WINDOWS_SCRATCH
+
+          $currentSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+          $trustedRootOwners = @(
+            $currentSid,
+            'S-1-5-18',
+            'S-1-5-32-544',
+            'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
+          )
+
+          function Remove-VerifiedWindowsDirectory {
+            param(
+              [string]$Label,
+              [string]$DirPath,
+              [string]$ExpectedCanonicalPath,
+              [string]$CreatedFlag,
+              [string]$ExpectedFileId,
+              [string]$ExpectedCtime
+            )
+            if ([string]::IsNullOrWhiteSpace($DirPath)) {
+              Write-CleanupLog "SKIPPED ($Label): Path not registered."
+              return
+            }
+            $exists = Test-Path -LiteralPath $DirPath
+            if ($CreatedFlag -ne 'true') {
+              if ($exists) {
+                $msg = "INCONCLUSIVE_OWNERSHIP ($Label): '$DirPath' exists without verified creation flag. PRESERVED (not deleted)."
+                Write-CleanupLog $msg
+                $cleanupFailures.Add($msg)
+              } else {
+                Write-CleanupLog "NOT_CREATED ($Label): '$DirPath' was not created and does not exist."
+              }
+              return
+            }
+            if (-not $exists) {
+              Write-CleanupLog "ALREADY_ABSENT ($Label): '$DirPath' does not exist."
+              return
+            }
+
+            try {
+              if ($runToken -notmatch '^[0-9a-f]{8}$' -or $DirPath -ne $ExpectedCanonicalPath) {
+                $msg = "INCONCLUSIVE_OWNERSHIP ($Label): Path '$DirPath' failed canonical binding against expected '$ExpectedCanonicalPath'. PRESERVED."
+                Write-CleanupLog $msg
+                $cleanupFailures.Add($msg)
+                return
+              }
+
+              $parentPath = Split-Path -Path $DirPath -Parent
+              if ($parentPath -ne 'C:\') {
+                $msg = "INCONCLUSIVE_OWNERSHIP ($Label): Parent '$parentPath' is not trusted root C:\. PRESERVED."
+                Write-CleanupLog $msg
+                $cleanupFailures.Add($msg)
+                return
+              }
+              $parentItem = Get-Item -LiteralPath $parentPath -Force
+              if (($parentItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                $msg = "INCONCLUSIVE_OWNERSHIP ($Label): Trusted ancestor C:\ is a ReparsePoint. PRESERVED."
+                Write-CleanupLog $msg
+                $cleanupFailures.Add($msg)
+                return
+              }
+              $parentOwnerSid = (Get-Acl -LiteralPath $parentPath).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+              if ($trustedRootOwners -notcontains $parentOwnerSid) {
+                $msg = "INCONCLUSIVE_OWNERSHIP ($Label): Ancestor C:\ owner '$parentOwnerSid' is untrusted. PRESERVED."
+                Write-CleanupLog $msg
+                $cleanupFailures.Add($msg)
+                return
+              }
+
+              $item = Get-Item -LiteralPath $DirPath -Force
+              if (-not $item.PSIsContainer -or $item.FullName -ne $ExpectedCanonicalPath) {
+                $msg = "INCONCLUSIVE_OWNERSHIP ($Label): Target '$DirPath' is not expected directory '$ExpectedCanonicalPath'. PRESERVED."
+                Write-CleanupLog $msg
+                $cleanupFailures.Add($msg)
+                return
+              }
+              if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                $msg = "INCONCLUSIVE_OWNERSHIP ($Label): Target '$DirPath' is a ReparsePoint/Junction! PRESERVED."
+                Write-CleanupLog $msg
+                $cleanupFailures.Add($msg)
+                return
+              }
+              $ownerSid = (Get-Acl -LiteralPath $DirPath).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+              if ($ownerSid -ne $currentSid -and $ownerSid -ne 'S-1-5-32-544') {
+                $msg = "INCONCLUSIVE_OWNERSHIP ($Label): Owner SID '$ownerSid' != runner/Admin. PRESERVED."
+                Write-CleanupLog $msg
+                $cleanupFailures.Add($msg)
+                return
+              }
+              $actualCtime = $item.CreationTimeUtc.Ticks.ToString()
+              if ([string]::IsNullOrWhiteSpace($ExpectedCtime) -or $actualCtime -ne $ExpectedCtime) {
+                $msg = "INCONCLUSIVE_OWNERSHIP ($Label): CreationTimeTicks '$actualCtime' != expected '$ExpectedCtime'. PRESERVED."
+                Write-CleanupLog $msg
+                $cleanupFailures.Add($msg)
+                return
+              }
+              $actualFileId = Get-NtfsFileId -Path $DirPath
+              if ([string]::IsNullOrWhiteSpace($ExpectedFileId) -or $actualFileId -ne $ExpectedFileId) {
+                $msg = "INCONCLUSIVE_OWNERSHIP ($Label): NTFS FileId '$actualFileId' != expected '$ExpectedFileId'. PRESERVED."
+                Write-CleanupLog $msg
+                $cleanupFailures.Add($msg)
+                return
+              }
+              $reparseChild = Get-ChildItem -LiteralPath $DirPath -Recurse -Force -ErrorAction Stop |
+                Where-Object { ($_.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0 } |
+                Select-Object -First 1
+              if ($null -ne $reparseChild) {
+                $msg = "INCONCLUSIVE_OWNERSHIP ($Label): Descendant ReparsePoint '$($reparseChild.FullName)' detected! PRESERVED."
+                Write-CleanupLog $msg
+                $cleanupFailures.Add($msg)
+                return
+              }
+
+              Remove-Item -LiteralPath $DirPath -Recurse -Force -ErrorAction Stop
+              if (Test-Path -LiteralPath $DirPath) {
+                $msg = "REMOVAL_FAILED ($Label): '$DirPath' still exists after Remove-Item."
+                Write-CleanupLog $msg
+                $cleanupFailures.Add($msg)
+              } else {
+                Write-CleanupLog "REMOVED_VERIFIED ($Label): '$DirPath' (FileId=$actualFileId, Owner=$ownerSid, Ancestor=C:\)"
+              }
+            } catch {
+              $msg = "CLEANUP_EXCEPTION ($Label): Error handling '$DirPath': $_"
+              Write-CleanupLog $msg
+              $cleanupFailures.Add($msg)
+            }
+          }
+
+          Remove-VerifiedWindowsDirectory `
+            -Label 'WindowsScratch' `
+            -DirPath $scratchDir `
+            -ExpectedCanonicalPath "C:\aik_scratch_$runToken" `
+            -CreatedFlag $env:AIK_WINDOWS_SCRATCH_CREATED `
+            -ExpectedFileId $env:AIK_WINDOWS_SCRATCH_FILEID `
+            -ExpectedCtime $env:AIK_WINDOWS_SCRATCH_CTIME
+
+          Remove-VerifiedWindowsDirectory `
+            -Label 'WindowsStaging' `
+            -DirPath $stagingDir `
+            -ExpectedCanonicalPath "C:\aik_staging_$runToken" `
+            -CreatedFlag $env:AIK_WINDOWS_STAGING_CREATED `
+            -ExpectedFileId $env:AIK_WINDOWS_STAGING_FILEID `
+            -ExpectedCtime $env:AIK_WINDOWS_STAGING_CTIME
+
+          if (-not [string]::IsNullOrWhiteSpace($userName)) {
+            $u = Get-LocalUser -Name $userName -ErrorAction SilentlyContinue
+            if ($env:AIK_WINDOWS_USER_CREATED -eq 'true') {
+              if ($null -eq $u) {
+                Write-CleanupLog "ALREADY_ABSENT (WindowsUser): '$userName' does not exist."
+              } elseif ($runToken -notmatch '^[0-9a-f]{8}$' -or $userName -ne "aik_w_$runToken") {
+                $msg = "INCONCLUSIVE_OWNERSHIP (WindowsUser): Name '$userName' failed token binding. PRESERVED."
+                Write-CleanupLog $msg
+                $cleanupFailures.Add($msg)
+              } elseif ([string]::IsNullOrWhiteSpace($expectedUserSid) -or $u.SID.Value -ne $expectedUserSid -or $u.SID.Value -eq $currentSid) {
+                $msg = "INCONCLUSIVE_OWNERSHIP (WindowsUser): SID '$($u.SID.Value)' != expected '$expectedUserSid' or matches runner. PRESERVED."
+                Write-CleanupLog $msg
+                $cleanupFailures.Add($msg)
+              } elseif ($u.Description -ne $userComment -or $userComment -ne "aik_p12_$runToken") {
+                $msg = "INCONCLUSIVE_OWNERSHIP (WindowsUser): Description '$($u.Description)' != expected '$userComment'. PRESERVED."
+                Write-CleanupLog $msg
+                $cleanupFailures.Add($msg)
+              } else {
+                try {
+                  Remove-LocalUser -SID $u.SID -ErrorAction Stop
+                  $uAfter = Get-LocalUser -Name $userName -ErrorAction SilentlyContinue
+                  if ($null -ne $uAfter) {
+                    $msg = "REMOVAL_FAILED (WindowsUser): '$userName' still exists after Remove-LocalUser."
+                    Write-CleanupLog $msg
+                    $cleanupFailures.Add($msg)
+                  } else {
+                    Write-CleanupLog "REMOVED_VERIFIED (WindowsUser): '$userName' (SID=$expectedUserSid, Description=$userComment)"
+                  }
+                } catch {
+                  $msg = "CLEANUP_EXCEPTION (WindowsUser): Failed to remove '$userName': $_"
+                  Write-CleanupLog $msg
+                  $cleanupFailures.Add($msg)
+                }
+              }
+            } elseif ($null -ne $u) {
+              $msg = "INCONCLUSIVE_OWNERSHIP (WindowsUser): '$userName' exists without verified creation flag. PRESERVED."
+              Write-CleanupLog $msg
+              $cleanupFailures.Add($msg)
+            }
+          }
+
+          if ($cleanupFailures.Count -gt 0) {
+            $msg = $cleanupFailures -join " | "
+            Write-CleanupLog "MANDATORY_CLEANUP_FAILED: $msg"
+          } else {
+            Write-CleanupLog "UNOWNED_RESOURCES_DELETED=0"
+            Write-CleanupLog "Windows ephemeral resources successfully verified and cleaned up."
+          }
+
+          $hashFile = Join-Path $artifactDir 'artifact_hashes.sha256'
+          Get-ChildItem -LiteralPath $artifactDir -File |
+            Where-Object { $_.Name -ne 'artifact_hashes.sha256' } |
+            Sort-Object Name |
+            ForEach-Object {
+              $h = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash
+              "$h  $($_.Name)"
+            } | Set-Content -LiteralPath $hashFile -Encoding utf8
+
+          if ($cleanupFailures.Count -gt 0) {
+            $msg = $cleanupFailures -join " | "
+            throw "MANDATORY_CLEANUP_FAILED: Ephemeral resources cleanup failed or inconclusive ownership: $msg"
+          }
+
+      - name: Cleanup Ephemeral Identity and Staging (Linux)
+        if: always() && runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          CLEANUP_ERRORS=0
+
+          ARTIFACT_DIR="${AIK_ARTIFACT_DIR:-${GITHUB_WORKSPACE}/AcceptanceArtifacts_Linux}"
+          mkdir -p "$ARTIFACT_DIR"
+          CLEANUP_LOG="${ARTIFACT_DIR}/cleanup.log"
+          log_cleanup() {
+            echo "[$(date -u '+%Y-%m-%dT%H:%M:%SZ')] $*" | tee -a "$CLEANUP_LOG"
+          }
+
+          RUN_TOKEN="${AIK_LINUX_TOKEN:-}"
+          USER_NAME="${AIREPO_SECONDARY_WORKER_USER:-}"
+          USER_GECOS="${AIK_LINUX_USER_GECOS:-}"
+          EXPECTED_USER_UID="${AIK_LINUX_USER_UID:-}"
+          STAGING_DIR="${AIK_LINUX_STAGING:-}"
+          STAGING_DEV_INO="${AIK_LINUX_STAGING_DEV_INO:-}"
+          DOTNET_STAGING="${AIK_LINUX_DOTNET_STAGING:-}"
+          DOTNET_STAGING_DEV_INO="${AIK_LINUX_DOTNET_STAGING_DEV_INO:-}"
+          PREFLIGHT_ROOT="${AIK_LINUX_PREFLIGHT_ROOT:-}"
+          PREFLIGHT_DEV_INO="${AIK_LINUX_PREFLIGHT_DEV_INO:-}"
+          RUNNER_UID=$(id -u)
+
+          verify_trusted_tmp_ancestor() {
+            [ ! -L "/tmp" ] && [ -d "/tmp" ] || return 1
+            [ "$(stat -c '%u' /tmp)" -eq 0 ] || return 1
+            local tmp_perm
+            tmp_perm=$(stat -c '%A' /tmp)
+            [[ "$tmp_perm" == *t || "$tmp_perm" == *T ]] || return 1
+            return 0
+          }
+
+          cleanup_dir_securely() {
+            local dir_path="$1"
+            local expected_regex="$2"
+            local flag_created="$3"
+            local expected_dev_ino="$4"
+            local dir_desc="$5"
+
+            if [ -z "$dir_path" ]; then
+              log_cleanup "SKIPPED ($dir_desc): Path not registered."
+              return
+            fi
+
+            if [ "$flag_created" != "true" ]; then
+              if [ -e "$dir_path" ] || [ -L "$dir_path" ]; then
+                log_cleanup "INCONCLUSIVE_OWNERSHIP ($dir_desc): '$dir_path' exists without verified creation flag. PRESERVED."
+                CLEANUP_ERRORS=$((CLEANUP_ERRORS + 1))
+              else
+                log_cleanup "NOT_CREATED ($dir_desc): '$dir_path' was not created and does not exist."
+              fi
+              return
+            fi
+
+            if [ ! -e "$dir_path" ] && [ ! -L "$dir_path" ]; then
+              log_cleanup "ALREADY_ABSENT ($dir_desc): '$dir_path' already removed."
+              return
+            fi
+
+            if [[ ! "$dir_path" =~ $expected_regex ]]; then
+              log_cleanup "INCONCLUSIVE_OWNERSHIP ($dir_desc): '$dir_path' failed path regex binding. PRESERVED."
+              CLEANUP_ERRORS=$((CLEANUP_ERRORS + 1))
+              return
+            fi
+
+            if ! verify_trusted_tmp_ancestor || [ "$(dirname "$dir_path")" != "/tmp" ]; then
+              log_cleanup "INCONCLUSIVE_OWNERSHIP ($dir_desc): Ancestor /tmp failed root-owned sticky-bit non-symlink check. PRESERVED."
+              CLEANUP_ERRORS=$((CLEANUP_ERRORS + 1))
+              return
+            fi
+
+            if [ -L "$dir_path" ] || [ ! -d "$dir_path" ]; then
+              log_cleanup "INCONCLUSIVE_OWNERSHIP ($dir_desc): '$dir_path' is a symlink or not a directory! PRESERVED."
+              CLEANUP_ERRORS=$((CLEANUP_ERRORS + 1))
+              return
+            fi
+
+            local dir_owner dir_dev_ino
+            dir_owner=$(stat -c '%u' "$dir_path" 2>/dev/null || echo -1)
+            if [ "$dir_owner" -ne "$RUNNER_UID" ]; then
+              log_cleanup "INCONCLUSIVE_OWNERSHIP ($dir_desc): Owner UID $dir_owner != runner UID $RUNNER_UID! PRESERVED."
+              CLEANUP_ERRORS=$((CLEANUP_ERRORS + 1))
+              return
+            fi
+
+            dir_dev_ino=$(stat -c '%d:%i' "$dir_path" 2>/dev/null || echo '')
+            if [ -z "$expected_dev_ino" ] || [ "$dir_dev_ino" != "$expected_dev_ino" ]; then
+              log_cleanup "INCONCLUSIVE_OWNERSHIP ($dir_desc): dev:ino '$dir_dev_ino' != expected '$expected_dev_ino'! PRESERVED."
+              CLEANUP_ERRORS=$((CLEANUP_ERRORS + 1))
+              return
+            fi
+
+            if ! rm -rf -- "$dir_path"; then
+              log_cleanup "ERROR ($dir_desc): rm -rf failed for '$dir_path'!"
+              CLEANUP_ERRORS=$((CLEANUP_ERRORS + 1))
+              return
+            fi
+            if [ -e "$dir_path" ] || [ -L "$dir_path" ]; then
+              log_cleanup "ERROR ($dir_desc): '$dir_path' still exists after rm -rf!"
+              CLEANUP_ERRORS=$((CLEANUP_ERRORS + 1))
+              return
+            fi
+            log_cleanup "REMOVED_VERIFIED ($dir_desc): '$dir_path' (dev:ino=$dir_dev_ino, OwnerUID=$dir_owner, Ancestor=/tmp)"
+          }
+
+          if [ -n "$PREFLIGHT_ROOT" ]; then
+            cleanup_dir_securely "$PREFLIGHT_ROOT" '^/tmp/aik-preflight-traversal-[A-Za-z0-9]{6}$' "true" "$PREFLIGHT_DEV_INO" "preflight root"
+          fi
+
+          if [ -n "$USER_NAME" ]; then
+            if [ "${AIK_LINUX_USER_CREATED:-false}" = "true" ]; then
+              if id "$USER_NAME" >/dev/null 2>&1; then
+                ACTUAL_UID=$(id -u "$USER_NAME" 2>/dev/null || echo 0)
+                ACTUAL_GECOS=$(getent passwd "$USER_NAME" | cut -d: -f5 || echo '')
+                ACTUAL_HOME=$(getent passwd "$USER_NAME" | cut -d: -f6 || echo '')
+
+                if [[ ! "$RUN_TOKEN" =~ ^[0-9a-f]{8}$ ]] || [ "$USER_NAME" != "aik_w_${RUN_TOKEN}" ]; then
+                  log_cleanup "INCONCLUSIVE_OWNERSHIP (LinuxUser): '$USER_NAME' failed token binding. PRESERVED."
+                  CLEANUP_ERRORS=$((CLEANUP_ERRORS + 1))
+                elif [ -z "$EXPECTED_USER_UID" ] || [ "$ACTUAL_UID" -ne "$EXPECTED_USER_UID" ] || [ "$ACTUAL_UID" -lt 1000 ] || [ "$ACTUAL_UID" -eq "$RUNNER_UID" ]; then
+                  log_cleanup "INCONCLUSIVE_OWNERSHIP (LinuxUser): UID $ACTUAL_UID failed verification (expected=$EXPECTED_USER_UID, runner=$RUNNER_UID). PRESERVED."
+                  CLEANUP_ERRORS=$((CLEANUP_ERRORS + 1))
+                elif [ "$ACTUAL_GECOS" != "$USER_GECOS" ] || [ "$USER_GECOS" != "aik_p12_${RUN_TOKEN}" ]; then
+                  log_cleanup "INCONCLUSIVE_OWNERSHIP (LinuxUser): GECOS '$ACTUAL_GECOS' != expected '$USER_GECOS'. PRESERVED."
+                  CLEANUP_ERRORS=$((CLEANUP_ERRORS + 1))
+                elif [ "$ACTUAL_HOME" != "/home/${USER_NAME}" ] || [ -L "/home" ] || [ ! -d "/home" ] || [ "$(stat -c '%u' /home)" -ne 0 ]; then
+                  log_cleanup "INCONCLUSIVE_OWNERSHIP (LinuxUser): Home '$ACTUAL_HOME' or /home ancestor failed verification. PRESERVED."
+                  CLEANUP_ERRORS=$((CLEANUP_ERRORS + 1))
+                elif { [ -e "$ACTUAL_HOME" ] || [ -L "$ACTUAL_HOME" ]; } && { [ -L "$ACTUAL_HOME" ] || [ ! -d "$ACTUAL_HOME" ] || [ "$(stat -c '%u' "$ACTUAL_HOME")" -ne "$ACTUAL_UID" ]; }; then
+                  log_cleanup "INCONCLUSIVE_OWNERSHIP (LinuxUser): Home '$ACTUAL_HOME' symlink/owner check failed. PRESERVED."
+                  CLEANUP_ERRORS=$((CLEANUP_ERRORS + 1))
+                else
+                  if ! sudo userdel -r -f "$USER_NAME"; then
+                    log_cleanup "ERROR (LinuxUser): userdel failed for '$USER_NAME'!"
+                    CLEANUP_ERRORS=$((CLEANUP_ERRORS + 1))
+                  elif id "$USER_NAME" >/dev/null 2>&1; then
+                    log_cleanup "ERROR (LinuxUser): '$USER_NAME' still exists after userdel!"
+                    CLEANUP_ERRORS=$((CLEANUP_ERRORS + 1))
+                  else
+                    log_cleanup "REMOVED_VERIFIED (LinuxUser): '$USER_NAME' (UID=$ACTUAL_UID, GECOS=$ACTUAL_GECOS, Home=$ACTUAL_HOME)"
+                  fi
+                fi
+              else
+                log_cleanup "ALREADY_ABSENT (LinuxUser): '$USER_NAME' does not exist."
+              fi
+            elif id "$USER_NAME" >/dev/null 2>&1; then
+              log_cleanup "INCONCLUSIVE_OWNERSHIP (LinuxUser): '$USER_NAME' exists without verified creation flag. PRESERVED."
+              CLEANUP_ERRORS=$((CLEANUP_ERRORS + 1))
+            fi
+          fi
+
+          cleanup_dir_securely "$STAGING_DIR" "^/tmp/aik_staging_${RUN_TOKEN}$" "${AIK_LINUX_STAGING_CREATED:-false}" "$STAGING_DEV_INO" "staging directory"
+          cleanup_dir_securely "$DOTNET_STAGING" "^/tmp/aik_dotnet_${RUN_TOKEN}$" "${AIK_LINUX_DOTNET_STAGING_CREATED:-false}" "$DOTNET_STAGING_DEV_INO" ".NET staging directory"
+
+          if [ "$CLEANUP_ERRORS" -gt 0 ]; then
+            log_cleanup "MANDATORY_CLEANUP_FAILED: Ephemeral resources cleanup failed or inconclusive ownership ($CLEANUP_ERRORS errors)."
+          else
+            log_cleanup "UNOWNED_RESOURCES_DELETED=0"
+            log_cleanup "Linux ephemeral resources successfully verified and cleaned up."
+          fi
+
+          (
+            cd "$ARTIFACT_DIR"
+            find . -maxdepth 1 -type f ! -name 'artifact_hashes.sha256' -printf '%f\n' | sort | while read -r f; do
+              sha256sum "$f"
+            done > artifact_hashes.sha256
+          )
+
+          if [ "$CLEANUP_ERRORS" -gt 0 ]; then
+            exit 1
+          fi
+
+      - name: Upload Acceptance Evidence Artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: cross-principal-acceptance-${{ matrix.os }}
+          path: AcceptanceArtifacts_${{ runner.os }}/**
+          if-no-files-found: warn
+          retention-days: 14
+
+  # =====================================================================
+  # ISOLATED JOB: Residual Issue #62 Per-Test TRX Collection & Audit
+  # Runs in a clean, separate VM with ZERO secondary-worker env vars.
+  # =====================================================================
+  residual-issue62:
+    name: Residual Issue #62 TRX (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - windows-2025
+          - ubuntu-24.04
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Restore
+        run: dotnet restore
+
+      - name: Build
+        run: dotnet build -c Release --no-restore
+
+      - name: Prepare Windows Residual Test Scratch
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $scratch = Join-Path $env:USERPROFILE 'airepo_residual_scratch'
+          New-Item -ItemType Directory -Path $scratch -Force -ErrorAction Stop | Out-Null
+          "AIREPO_TEST_SCRATCH_ROOT=$scratch" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Execute Residual Issue #62 Suite and Audit TRX (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $artifactDir = Join-Path $env:GITHUB_WORKSPACE 'ResidualArtifacts_Windows'
+          New-Item -ItemType Directory -Path $artifactDir -Force | Out-Null
+          $execLog = Join-Path $artifactDir 'residual_test_execution.log'
+          $auditLog = Join-Path $artifactDir 'residual_trx_audit.txt'
+          $trxFile = Join-Path $artifactDir 'residual_issue62_acceptance.trx'
+
+          $filter = "FullyQualifiedName!=AiRepoKit.WorkflowExecution.Tests.WorkflowBrokerTests.Broker_CrossPrincipalIPC_OSLevelDifferentPrincipal_GenuineExecutionOrMarkNotExecuted"
+          $ErrorActionPreference = 'Continue'
+          $output = & dotnet test tests/AiRepoKit.WorkflowExecution.Tests/AiRepoKit.WorkflowExecution.Tests.csproj `
+            -c Release `
+            --no-build `
+            --filter $filter `
+            --results-directory $artifactDir `
+            --logger "trx;LogFileName=residual_issue62_acceptance.trx" `
+            --logger "console;verbosity=detailed" 2>&1
+          $exitCode = $LASTEXITCODE
+          $ErrorActionPreference = 'Stop'
+
+          $output | ForEach-Object { $_.ToString() } | Set-Content -LiteralPath $execLog -Encoding utf8
+          if ($exitCode -ne 0) {
+            throw "RESIDUAL_TEST_FAILED: dotnet test returned exit code $exitCode."
+          }
+          if (-not (Test-Path -LiteralPath $trxFile)) {
+            throw "RESIDUAL_TRX_NOT_FOUND: '$trxFile' missing."
+          }
+
+          [xml]$trx = Get-Content -LiteralPath $trxFile
+          $c = $trx.TestRun.ResultSummary.Counters
+          $total = [int]$c.total
+          $executed = [int]$c.executed
+          $passed = [int]$c.passed
+          $failed = [int]$c.failed
+          $notExecuted = [int]$c.notExecuted
+
+          $results = @($trx.TestRun.Results.UnitTestResult)
+          $byOutcome = @{}
+          foreach ($r in $results) {
+            $byOutcome[$r.testName] = $r.outcome
+          }
+
+          $mandatoryTests = @(
+            'WorkflowSchedulerMultiprocessLockTests.AbruptProcessTermination_ReleasesOsLockHandles',
+            'WorkflowSchedulerMultiprocessLockTests.IntegrityInspector_ActiveLease_AdversarialForeignProcess_ForgesOwnerAuth_ReportsUnhealthy',
+            'WorkflowSchedulerMultiprocessLockTests.IntegrityInspector_WindowsNoByteLockSpoof_Rejected',
+            'WorkflowBrokerTests.Broker_DurableQuarantinePersistenceFailure_FailsClosedAndBlocksAdmissions',
+            'WorkflowBrokerTests.Broker_RealWorkerSubprocessTermination_TransitionsToQuarantined',
+            'WorkflowBrokerTests.Broker_RealBrokerSubprocessCrashAndRestart_RecoversOrphanedActiveLeases',
+            'WorkflowBrokerTests.Broker_Shutdown_InjectedQuarantineFailure_FailsClosedRetainsDomainLockAndFencesNextBroker',
+            'WorkflowBrokerTests.Broker_OfflineMaintenance_ValidP09Reconciliation_CleanlyReleasesMaintenanceLease',
+            'WorkflowBrokerTests.Broker_OfflineMaintenance_FailedP09Audit_PreservesMaintenanceInProgress',
+            'WorkflowBrokerTests.Broker_DirectMaintenanceReleaseWithoutReconciliation_FailsAndPreservesQuarantine',
+            'WorkflowBrokerTests.Broker_RogueServerIdentity_FailsVerification',
+            'WorkflowBrokerTests.Broker_UnauthorizedClientIdentity_FailsVerification',
+            'WorkflowBrokerTests.Broker_MutualAuthentication_RejectsFakeBrokerUnderWorkerIdentity',
+            'WorkflowBrokerTests.Broker_CrossPrincipalIPC_UnauthorizedIdentity_RejectedNoSameUserFallback',
+            'WorkflowBrokerTests.Broker_WindowsStorageRoot_RealNtfsJunction_ServerRejectsBeforeAdmission',
+            'WorkflowBrokerTests.Broker_WindowsStorageRoot_PreExistingRealNtfsJunctionLocks_ServerRejectsBeforeAdmission',
+            'WorkflowBrokerTests.Broker_Slice01HashesPreserved_AllSixMatch',
+            'WorkflowBrokerTests.Broker_FrozenContractsAndPublicSurface_ContainsExactlyThirtySixTypes',
+            'ArchitectureAndBoundaryTests.PublicSurface_ContainsExactlyThirtySixFrozenTypes'
+          )
+
+          $auditLines = [System.Collections.Generic.List[string]]::new()
+          $auditLines.Add("RESIDUAL_WINDOWS_COUNTERS: Total=$total Executed=$executed Passed=$passed Failed=$failed NotExecuted=$notExecuted")
+          if ($failed -ne 0 -or $passed -le 0) {
+            throw "RESIDUAL_GATE_FAILED: Expected Failed=0 and Passed>0 (got Passed=$passed, Failed=$failed)."
+          }
+
+          $missing = [System.Collections.Generic.List[string]]::new()
+          foreach ($req in $mandatoryTests) {
+            $match = $results | Where-Object { $_.testName -like "*$req" } | Select-Object -First 1
+            if ($null -eq $match -or $match.outcome -ne 'Passed') {
+              $state = if ($null -eq $match) { 'MISSING' } else { $match.outcome }
+              $missing.Add("$req=$state")
+              $auditLines.Add("MANDATORY_FAIL: $req -> $state")
+            } else {
+              $auditLines.Add("MANDATORY_PASS: $($match.testName) -> Passed")
+            }
+          }
+
+          $skipped = @($results | Where-Object { $_.outcome -ne 'Passed' })
+          $auditLines.Add("NON_PASSED_COUNT: $($skipped.Count)")
+          foreach ($sk in $skipped) {
+            $auditLines.Add("NON_PASSED_ITEM: $($sk.testName) [$($sk.outcome)]")
+          }
+
+          $auditLines | Set-Content -LiteralPath $auditLog -Encoding utf8
+          $auditLines | ForEach-Object { Write-Host $_ }
+
+          $hashFile = Join-Path $artifactDir 'artifact_hashes.sha256'
+          Get-ChildItem -LiteralPath $artifactDir -File |
+            Where-Object { $_.Name -ne 'artifact_hashes.sha256' } |
+            Sort-Object Name |
+            ForEach-Object {
+              $h = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash
+              "$h  $($_.Name)"
+            } | Set-Content -LiteralPath $hashFile -Encoding utf8
+
+          if ($missing.Count -gt 0) {
+            throw "RESIDUAL_MANDATORY_TESTS_MISSING: $($missing -join ', ')"
+          }
+
+      - name: Execute Residual Issue #62 Suite and Audit TRX (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          ARTIFACT_DIR="${GITHUB_WORKSPACE}/ResidualArtifacts_Linux"
+          mkdir -p "$ARTIFACT_DIR"
+          EXEC_LOG="${ARTIFACT_DIR}/residual_test_execution.log"
+          AUDIT_LOG="${ARTIFACT_DIR}/residual_trx_audit.txt"
+          TRX_FILE="${ARTIFACT_DIR}/residual_issue62_acceptance.trx"
+
+          FILTER="FullyQualifiedName!=AiRepoKit.WorkflowExecution.Tests.WorkflowBrokerTests.Broker_CrossPrincipalIPC_OSLevelDifferentPrincipal_GenuineExecutionOrMarkNotExecuted"
+          set +e
+          dotnet test tests/AiRepoKit.WorkflowExecution.Tests/AiRepoKit.WorkflowExecution.Tests.csproj \
+            -c Release \
+            --no-build \
+            --filter "$FILTER" \
+            --results-directory "$ARTIFACT_DIR" \
+            --logger "trx;LogFileName=residual_issue62_acceptance.trx" \
+            --logger "console;verbosity=detailed" > "$EXEC_LOG" 2>&1
+          EXIT_CODE=$?
+          set -e
+
+          if [ $EXIT_CODE -ne 0 ]; then
+            tail -n 80 "$EXEC_LOG"
+            echo "RESIDUAL_TEST_FAILED: dotnet test returned exit code $EXIT_CODE." >&2
+            exit $EXIT_CODE
+          fi
+
+          if [ ! -f "$TRX_FILE" ]; then
+            echo "RESIDUAL_TRX_NOT_FOUND: '$TRX_FILE' missing." >&2
+            exit 1
+          fi
+
+          AUDIT_PY='
+          import sys
+          import xml.etree.ElementTree as ET
+
+          trx_path = sys.argv[1]
+          audit_path = sys.argv[2]
+          expected_ns = "http://microsoft.com/schemas/VisualStudio/TeamTest/2010"
+
+          tree = ET.parse(trx_path)
+          root = tree.getroot()
+          ns = {"t": expected_ns}
+          c = root.find("t:ResultSummary/t:Counters", ns)
+          if c is None:
+              print("RESIDUAL_TRX_ERROR: Counters missing", file=sys.stderr)
+              sys.exit(1)
+
+          total = int(c.attrib.get("total", "-1"))
+          executed = int(c.attrib.get("executed", "-1"))
+          passed = int(c.attrib.get("passed", "-1"))
+          failed = int(c.attrib.get("failed", "-1"))
+          not_executed = int(c.attrib.get("notExecuted", "-1"))
+
+          results = root.findall("t:Results/t:UnitTestResult", ns)
+          mandatory = [
+              "WorkflowSchedulerMultiprocessLockTests.AbruptProcessTermination_ReleasesOsLockHandles",
+              "WorkflowSchedulerMultiprocessLockTests.IntegrityInspector_ActiveLease_AdversarialForeignProcess_ForgesOwnerAuth_ReportsUnhealthy",
+              "WorkflowSchedulerMultiprocessLockTests.IntegrityInspector_LinuxOpenFdWithoutLock_IsNotAcceptedAsLockOwnership",
+              "WorkflowSchedulerMultiprocessLockTests.IntegrityInspector_LinuxSameInodeAdversarialSubstitution_Evaluated",
+              "WorkflowSchedulerMultiprocessLockTests.LinuxLockTypeCorrelation_DotNetLocksAreFlock_NotPosixOrOfd",
+              "WorkflowBrokerTests.Broker_DurableQuarantinePersistenceFailure_FailsClosedAndBlocksAdmissions",
+              "WorkflowBrokerTests.Broker_RealWorkerSubprocessTermination_TransitionsToQuarantined",
+              "WorkflowBrokerTests.Broker_RealBrokerSubprocessCrashAndRestart_RecoversOrphanedActiveLeases",
+              "WorkflowBrokerTests.Broker_Shutdown_InjectedQuarantineFailure_FailsClosedRetainsDomainLockAndFencesNextBroker",
+              "WorkflowBrokerTests.Broker_OfflineMaintenance_ValidP09Reconciliation_CleanlyReleasesMaintenanceLease",
+              "WorkflowBrokerTests.Broker_OfflineMaintenance_FailedP09Audit_PreservesMaintenanceInProgress",
+              "WorkflowBrokerTests.Broker_DirectMaintenanceReleaseWithoutReconciliation_FailsAndPreservesQuarantine",
+              "WorkflowBrokerTests.Broker_RogueServerIdentity_FailsVerification",
+              "WorkflowBrokerTests.Broker_UnauthorizedClientIdentity_FailsVerification",
+              "WorkflowBrokerTests.Broker_MutualAuthentication_RejectsFakeBrokerUnderWorkerIdentity",
+              "WorkflowBrokerTests.Broker_CrossPrincipalIPC_UnauthorizedIdentity_RejectedNoSameUserFallback",
+              "WorkflowBrokerTests.Broker_LinuxStorageRoot_PositiveControl_ProtectedHierarchy_StartsAndAdmitsWorkflows",
+              "WorkflowBrokerTests.Broker_LinuxStorageRoot_SymlinkInHierarchy_ServerRejectsBeforeAdmission",
+              "WorkflowBrokerTests.Broker_LinuxStorageRoot_PinnedDescriptorMismatch_ServerRejectsBeforeAdmission",
+              "WorkflowBrokerTests.Broker_Slice01HashesPreserved_AllSixMatch",
+              "WorkflowBrokerTests.Broker_FrozenContractsAndPublicSurface_ContainsExactlyThirtySixTypes",
+              "ArchitectureAndBoundaryTests.PublicSurface_ContainsExactlyThirtySixFrozenTypes",
+          ]
+
+          lines = [f"RESIDUAL_LINUX_COUNTERS: Total={total} Executed={executed} Passed={passed} Failed={failed} NotExecuted={not_executed}"]
+          missing = []
+          for req in mandatory:
+              matched = [r for r in results if r.attrib.get("testName", "").endswith(req)]
+              if not matched or matched[0].attrib.get("outcome") != "Passed":
+                  state = "MISSING" if not matched else matched[0].attrib.get("outcome", "UNKNOWN")
+                  missing.append(f"{req}={state}")
+                  lines.append(f"MANDATORY_FAIL: {req} -> {state}")
+              else:
+                  tn = matched[0].attrib.get("testName", "")
+                  lines.append(f"MANDATORY_PASS: {tn} -> Passed")
+
+          non_passed = [r for r in results if r.attrib.get("outcome") != "Passed"]
+          lines.append(f"NON_PASSED_COUNT: {len(non_passed)}")
+          for r in non_passed:
+              tn = r.attrib.get("testName", "")
+              oc = r.attrib.get("outcome", "")
+              lines.append(f"NON_PASSED_ITEM: {tn} [{oc}]")
+
+          with open(audit_path, "w", encoding="utf-8") as fh:
+              fh.write("\n".join(lines) + "\n")
+          for line in lines:
+              print(line)
+
+          if failed != 0 or passed <= 0 or missing:
+              print(f"RESIDUAL_GATE_FAILED: failed={failed} passed={passed} missing={missing}", file=sys.stderr)
+              sys.exit(1)
+          '
+
+          echo "$AUDIT_PY" | python3 -c "import sys, textwrap; exec(textwrap.dedent(sys.stdin.read()))" "$TRX_FILE" "$AUDIT_LOG"
+
+          (
+            cd "$ARTIFACT_DIR"
+            find . -maxdepth 1 -type f ! -name 'artifact_hashes.sha256' -printf '%f\n' | sort | while read -r f; do
+              sha256sum "$f"
+            done > artifact_hashes.sha256
+          )
+
+      - name: Upload Residual Issue #62 Artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: residual-issue62-trx-${{ matrix.os }}
+          path: ResidualArtifacts_${{ runner.os }}/**
+          if-no-files-found: warn
+          retention-days: 14
