@@ -101,31 +101,81 @@ internal static class WorkflowOrphanReconciler
         WorkflowPersistenceSnapshot? initialSnapshot = persistenceStore_.Load();
         long initialRevision = initialSnapshot?.Revision ?? 0;
 
-        // Step 1: Acquire domain.lock to coordinate maintenance entry
-        WorkflowSchedulerLockHandle domainLock = await WorkflowSchedulerLockPrimitives.AcquireExclusiveAsync(
-            paths.DomainLockPath,
-            lockTimeout,
-            cancellationToken_).ConfigureAwait(false);
-
+        // Step 1/2: Acquire the maintenance lock set without waiting for
+        // incompatible locks while holding domain.lock.
+        WorkflowSchedulerLockHandle? domainLock = null;
         WorkflowSchedulerLockHandle? modeLock = null;
         WorkflowSchedulerLockHandle? wfLock = null;
         string? publishedOwnerToken = null;
 
         try
         {
-            // Verify domain integrity document
-            WorkflowSchedulerDomainMetadata.ValidateIntegrityDocument(paths);
+            long startedAt = Environment.TickCount64;
 
-            // Step 2: Acquire domain-mode.lock exclusively (Maintenance mode) and workflow.lock
-            modeLock = await WorkflowSchedulerLockPrimitives.AcquireExclusiveAsync(
-                paths.DomainModeLockPath,
-                lockTimeout,
-                cancellationToken_).ConfigureAwait(false);
+            while (true)
+            {
+                cancellationToken_.ThrowIfCancellationRequested();
 
-            wfLock = await WorkflowSchedulerLockPrimitives.AcquireExclusiveAsync(
-                paths.GetWorkflowLockPath(workflowId),
-                lockTimeout,
-                cancellationToken_).ConfigureAwait(false);
+                double remainingMs = lockTimeout.TotalMilliseconds -
+                    (Environment.TickCount64 - startedAt);
+
+                if (remainingMs <= 0)
+                {
+                    throw new TimeoutException(
+                        "Timed out acquiring the exclusive orphan maintenance lock set.");
+                }
+
+                domainLock = await WorkflowSchedulerLockPrimitives.AcquireExclusiveAsync(
+                    paths.DomainLockPath,
+                    TimeSpan.FromMilliseconds(Math.Max(1, remainingMs)),
+                    cancellationToken_).ConfigureAwait(false);
+
+                try
+                {
+                    // Revalidate durable metadata on every coordinated attempt.
+                    WorkflowSchedulerDomainMetadata.ValidateIntegrityDocument(paths);
+                    WorkflowSchedulerDomainMetadata.ValidatePolicyDocument(paths);
+
+                    // Never block while holding domain.lock.
+                    modeLock = WorkflowSchedulerLockPrimitives.TryAcquireExclusive(
+                        paths.DomainModeLockPath);
+
+                    if (modeLock is not null)
+                    {
+                        wfLock = WorkflowSchedulerLockPrimitives.TryAcquireExclusive(
+                            paths.GetWorkflowLockPath(workflowId));
+                    }
+                }
+                finally
+                {
+                    if (wfLock is null)
+                    {
+                        modeLock?.Dispose();
+                        modeLock = null;
+
+                        domainLock.Dispose();
+                        domainLock = null;
+                    }
+                }
+
+                if (wfLock is not null)
+                {
+                    break;
+                }
+
+                remainingMs = lockTimeout.TotalMilliseconds -
+                    (Environment.TickCount64 - startedAt);
+
+                if (remainingMs <= 0)
+                {
+                    throw new TimeoutException(
+                        "Timed out acquiring the exclusive orphan maintenance lock set.");
+                }
+
+                await Task.Delay(
+                    TimeSpan.FromMilliseconds(Math.Max(1, Math.Min(25, remainingMs))),
+                    cancellationToken_).ConfigureAwait(false);
+            }
 
             // Step 3: Publish MaintenanceInProgress manifest with global exclusion
             publishedOwnerToken = WorkflowBrokerSecurityPrimitives.GenerateToken();
