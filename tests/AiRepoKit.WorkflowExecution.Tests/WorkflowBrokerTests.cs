@@ -6688,6 +6688,142 @@ public sealed class WorkflowBrokerTests : IDisposable
     }
 
     // =========================================================================
+    // Offline maintenance lock-ordering regression under real OS contention
+    // =========================================================================
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Broker_OfflineMaintenance_ContendedLock_DoesNotRetainDomainLock(bool contendModeLock_)
+    {
+        string root = this.CreateTempStorageRoot();
+        WorkflowSchedulerPaths paths = new(root);
+        WorkflowSchedulerDomainMetadata.InitializeOrValidate(
+            paths,
+            new WorkflowSchedulerPolicy(4, allowUnrestrictedExecution_: true));
+
+        WorkflowId workflowId = new("wf-offline-contention");
+        WorkflowPersistenceStore store = new(root, workflowId);
+        ExecutableTask task = new("task-1", "step-1", "do work");
+        ExecutableWork work = new(1, [task], [], [], [], []);
+        store.Initialize(WorkflowStateMachine.Create(work));
+
+        CompiledPrompt prompt = new("task-1", "instruction");
+        ExecutionEnvelope envelope = ExecutionEnvelope.Create(
+            work,
+            prompt,
+            ExecutionPermission.ReadOnly,
+            new ExecutionEnvironment(Path.GetFullPath(root)),
+            sessionReference_: null,
+            structuredOutput_: null,
+            timeout_: null);
+
+        string blockedPath = contendModeLock_
+            ? paths.DomainModeLockPath
+            : paths.GetWorkflowLockPath(workflowId.Value);
+
+        using WorkflowSchedulerLockHandle heldLock =
+            await WorkflowSchedulerLockPrimitives.AcquireExclusiveAsync(
+                blockedPath,
+                TimeSpan.FromSeconds(2));
+
+        // Establish genuine same-host OS lock contention before testing.
+        using WorkflowSchedulerLockHandle? duplicate =
+            WorkflowSchedulerLockPrimitives.TryAcquireExclusive(blockedPath);
+        Assert.Null(duplicate);
+
+        TestAgentExecutor agentExecutor = new(
+            new AgentProviderId("agent-1"),
+            AgentExecutionResult.Completed());
+        TestValidationExecutor validator = new(ValidationStrategy.Policy);
+        TestSideEffectReconciler reconciler = new();
+
+        using CancellationTokenSource cancellation = new();
+
+        Task maintenanceTask = WorkflowOrphanReconciler.ReconcileOrphanWorkflowAsync(
+            root,
+            store,
+            work,
+            envelope,
+            [agentExecutor],
+            [validator],
+            new WorkflowRepairPolicy(1, 1),
+            reconciler,
+            cancellation.Token);
+
+        try
+        {
+            // Allow the broker probe to complete and offline retry to begin.
+            await Task.Delay(1200);
+
+            Assert.False(
+                maintenanceTask.IsCompleted,
+                "Maintenance must remain pending while an OS lock is held.");
+
+            bool domainAvailable = false;
+
+            for (int attempt = 0; attempt < 30; attempt++)
+            {
+                using WorkflowSchedulerLockHandle? probe =
+                    WorkflowSchedulerLockPrimitives.TryAcquireExclusive(
+                        paths.DomainLockPath);
+
+                if (probe is not null)
+                {
+                    domainAvailable = true;
+                    break;
+                }
+
+                await Task.Delay(20);
+            }
+
+            Assert.True(
+                domainAvailable,
+                "Contended maintenance must not retain domain.lock during retry.");
+
+            if (!contendModeLock_)
+            {
+                bool modeAvailable = false;
+
+                for (int attempt = 0; attempt < 30; attempt++)
+                {
+                    using WorkflowSchedulerLockHandle? probe =
+                        WorkflowSchedulerLockPrimitives.TryAcquireExclusive(
+                            paths.DomainModeLockPath);
+
+                    if (probe is not null)
+                    {
+                        modeAvailable = true;
+                        break;
+                    }
+
+                    await Task.Delay(20);
+                }
+
+                Assert.True(
+                    modeAvailable,
+                    "Contended workflow.lock must not retain domain-mode.lock during retry.");
+            }
+
+            Assert.False(
+                File.Exists(paths.GetActiveLeasePath(workflowId.Value)),
+                "No maintenance manifest may be published before acquiring the complete lock set.");
+        }
+        finally
+        {
+            cancellation.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(
+                async () => await maintenanceTask);
+        }
+
+        using WorkflowSchedulerLockHandle? finalDomainProbe =
+            WorkflowSchedulerLockPrimitives.TryAcquireExclusive(
+                paths.DomainLockPath);
+
+        Assert.NotNull(finalDomainProbe);
+    }
+
+    // =========================================================================
     // 37. Offline Maintenance: Valid P09 Reconciliation Audited and Released
     // =========================================================================
 
